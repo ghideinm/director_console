@@ -1,0 +1,18 @@
+{
+  "name": "director-console",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "prepare": "husky",
+    "build:web": "tsc -p web/tsconfig.json",
+    "check:rust": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings",
+    "check": "npm run build:web && npm run check:rust && cargo test --workspace"
+  },
+  "devDependencies": {
+    "@commitlint/cli": "^20.1.0",
+    "@commitlint/config-conventional": "^20.0.0",
+    "husky": "^9.1.7",
+    "typescript": "^5.9.3"
+  }
+}

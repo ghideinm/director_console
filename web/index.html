@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>导演台</title>
+    <link rel="stylesheet" href="/style.css">
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>导演台</span></div>
+      <div class="header-divider"></div>
+      <div id="project-picker" class="project-picker"></div>
+      <span id="work-status" class="work-status" role="status" aria-live="polite"></span>
+      <button class="button button-quiet header-button" type="button" data-action="new-project"><span aria-hidden="true">＋</span> 新项目</button>
+    </header>
+    <div id="app" aria-live="off"></div>
+    <div id="notifications" class="notifications" aria-live="polite" aria-atomic="true"></div>
+    <dialog id="project-dialog" aria-labelledby="project-dialog-label">
+      <form id="create-project" class="stack">
+        <div class="panel-heading"><h2 id="project-dialog-label">新建项目</h2><button type="button" class="button button-icon" data-action="close-new-project" aria-label="关闭">×</button></div>
+        <label class="field">项目名<input name="title" maxlength="160" required autofocus></label>
+        <label class="field">剧情梗概<textarea name="premise" rows="6" placeholder="写下人物、事件与他们要做的选择" required></textarea></label>
+        <div class="actions dialog-actions"><button type="button" class="button button-quiet" data-action="close-new-project">取消</button><button type="submit" class="button button-primary">创建项目</button></div>
+      </form>
+    </dialog>
+  </body>
+</html>
