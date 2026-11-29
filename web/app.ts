@@ -1,4 +1,4 @@
-type Tab = 'draft' | 'preview' | 'review';
+type Tab = 'overview' | 'draft' | 'preview' | 'review';
 type AssetKind = 'image' | 'audio' | 'video';
 type TakeStatus = 'pending' | 'approved' | 'changes_requested';
 
@@ -31,6 +31,7 @@ interface Asset { id: string; kind: AssetKind; name: string; filename: string; d
 interface AudioCue { id: string; asset_id: string; shot_id: string; offset_frames: number }
 interface Project extends ProjectSummary { premise: string; fps: number; draft: Draft; assets: Asset[]; audio: AudioCue[] }
 interface TimedShot { shot: Shot; start: number; end: number }
+interface SceneGroup { scene: Scene; shots: Shot[]; start: number; end: number }
 type Change =
   | { type: 'edit_draft'; draft: Draft }
   | { type: 'update_project'; title: string; premise: string }
@@ -47,7 +48,7 @@ const workStatus = document.querySelector<HTMLSpanElement>('#work-status')!;
 const notifications = document.querySelector<HTMLDivElement>('#notifications')!;
 const projectDialog = document.querySelector<HTMLDialogElement>('#project-dialog')!;
 const createProjectForm = document.querySelector<HTMLFormElement>('#create-project')!;
-const tabs: Record<Tab, string> = { draft: '剧情与分镜', preview: '有声预演', review: '视频审查' };
+const tabs: Record<Tab, string> = { overview: '总览', draft: '剧情与分镜', preview: '有声预演', review: '视频审查' };
 const statuses: Record<TakeStatus, string> = { pending: '待审', approved: '通过', changes_requested: '返工' };
 const uploadAccept: Record<AssetKind, string> = { image: 'image/*', audio: 'audio/*', video: 'video/mp4,.mp4' };
 
@@ -56,6 +57,7 @@ let project: Project | null = null;
 let tab: Tab = 'draft';
 let selectedShotId: string | null = null;
 let selectedTakeId: string | null = null;
+let overviewExpanded = false;
 let busy = false;
 let notificationTimeout = 0;
 
@@ -111,6 +113,21 @@ function timedShots(item: Project = project!): TimedShot[] {
     start = end;
     return timing;
   });
+}
+
+function sceneGroups(timing: TimedShot[]): SceneGroup[] {
+  const groups: SceneGroup[] = [];
+  for (const { shot, start, end } of timing) {
+    const tail = groups.at(-1);
+    if (tail?.scene.id === shot.scene_id) {
+      tail.shots.push(shot);
+      tail.end = end;
+      continue;
+    }
+    const scene = project!.draft.scenes.find((item) => item.id === shot.scene_id);
+    if (scene) groups.push({ scene, shots: [shot], start, end });
+  }
+  return groups;
 }
 
 function takeCode(take: Take): string { return `v${String(take.version).padStart(2, '0')}`; }
@@ -176,7 +193,8 @@ function setProject(item: Project): void {
       ?? item.draft.shots.find((shot) => shot.takes.length > 0);
     selectedShotId = reviewShot?.id ?? null;
     selectedTakeId = null;
-    tab = reviewShot ? 'review' : 'draft';
+    overviewExpanded = false;
+    tab = item.draft.shots.length ? 'overview' : 'draft';
   }
   project = item;
   selectedShotId = (activeShot() ?? shots()[0])?.id ?? null;
@@ -203,10 +221,10 @@ function saveChange(change: Change, message = '已保存', focusShotId?: string)
   });
 }
 
-function selection(id: string): void {
+function selection(id: string, takeId: string | null = null): void {
   preview.pause();
   selectedShotId = id;
-  selectedTakeId = null;
+  selectedTakeId = takeId;
   preview.frame = timedShots().find(({ shot }) => shot.id === id)?.start ?? 0;
   render();
 }
@@ -229,16 +247,7 @@ function projectBar(): string {
 
 function shotList(): string {
   const draft = project!.draft;
-  const sceneGroups: { scene: Scene; shots: Shot[] }[] = [];
-  for (const shot of draft.shots) {
-    const tail = sceneGroups.at(-1);
-    if (tail?.scene.id === shot.scene_id) tail.shots.push(shot);
-    else {
-      const scene = draft.scenes.find((item) => item.id === shot.scene_id);
-      if (scene) sceneGroups.push({ scene, shots: [shot] });
-    }
-  }
-  const groups = sceneGroups.map(({ scene, shots: sceneShots }) => {
+  const groups = sceneGroups(timedShots()).map(({ scene, shots: sceneShots }) => {
     const index = draft.scenes.indexOf(scene);
     const buttons = sceneShots.map((shot) => {
       const take = shot.takes.find((entry) => entry.id === shot.selected_take_id) ?? shot.takes.at(-1);
@@ -354,6 +363,118 @@ function noShots(message: string): string {
   return `<div class="empty-state"><h2>还没有分镜</h2><p>${message}</p><button type="button" data-action="tab" data-tab="draft" class="button">返回剧情与分镜</button></div>`;
 }
 
+function trackPosition(start: number, end: number, total: number): string {
+  return `--start:${start / total * 100}%;--length:${(end - start) / total * 100}%`;
+}
+
+function overviewTrack(label: string, content: string, kind: string): string {
+  return `<div class="overview-row overview-${kind}"><div class="overview-label" title="${escapeHtml(label)}">${escapeHtml(label)}</div><div class="overview-track">${content}</div></div>`;
+}
+
+function overviewShot({ shot, start, end }: TimedShot, total: number, label: string, content: string, className: string): string {
+  return `<button type="button" class="overview-segment ${className}" style="${trackPosition(start, end, total)}" data-action="shot" data-id="${escapeHtml(shot.id)}" aria-current="${shot.id === selectedShotId}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}">${content}</button>`;
+}
+
+function overviewAudio(timing: TimedShot[], total: number): string {
+  const item = project!;
+  const byShot = new Map(timing.map((part) => [part.shot.id, part]));
+  const cues = item.audio.flatMap((cue) => {
+    const part = byShot.get(cue.shot_id);
+    const asset = assetById(cue.asset_id);
+    if (!part || !asset?.duration_ms) return [];
+    const start = part.start + cue.offset_frames;
+    const end = Math.min(total, start + asset.duration_ms * item.fps / 1000);
+    return [{ shot: part.shot, start, end, name: asset.name }];
+  }).sort((first, second) => first.start - second.start);
+  const lanes: { end: number; clips: string[] }[] = [];
+  for (const cue of cues) {
+    let lane = lanes.find((entry) => entry.end <= cue.start);
+    if (!lane) {
+      lane = { end: 0, clips: [] };
+      lanes.push(lane);
+    }
+    lane.end = cue.end;
+    lane.clips.push(overviewShot(cue, total, `${cue.shot.id} · ${cue.name}`, escapeHtml(cue.name), 'overview-audio-clip'));
+  }
+  return lanes.length
+    ? lanes.map((lane, index) => overviewTrack(index ? `声音 ${index + 1}` : '声音', lane.clips.join(''), 'audio')).join('')
+    : overviewTrack('声音', '<span class="overview-empty-track">暂无临时音轨</span>', 'audio');
+}
+
+function videoPlayer(shot: Shot, take: Take, asset: Asset, art?: Asset): string {
+  return `<video id="review-video" controls preload="metadata" playsinline data-asset="${escapeHtml(asset.id)}" src="${escapeHtml(mediaUrl(asset.id))}" ${art ? `poster="${escapeHtml(mediaUrl(art.id))}"` : ''} aria-label="${escapeHtml(shot.title)} ${takeCode(take)}"></video>`;
+}
+
+function overviewDetail(shot: Shot): string {
+  const take = shot.takes.at(-1);
+  const asset = take && assetById(take.asset_id);
+  const art = referenceImage(shot);
+  const selected = shot.takes.find((entry) => entry.id === shot.selected_take_id);
+  const buttons = `<button type="button" class="button" data-action="overview-edit" data-id="${escapeHtml(shot.id)}">编辑分镜</button>
+    <button type="button" class="button button-primary" data-action="overview-review" data-id="${escapeHtml(shot.id)}" ${take ? `data-take="${escapeHtml(take.id)}"` : ''}>打开审查</button>`;
+  return `<section class="overview-detail" aria-labelledby="overview-shot-title">
+    <div class="panel-heading overview-detail-heading"><div class="heading-detail"><span class="shot-code">${escapeHtml(shot.id)}</span><h2 id="overview-shot-title">${escapeHtml(shot.title)}</h2>
+    ${take ? `<span class="pill status-${statusClass(take.status)}">${takeCode(take)} · ${statuses[take.status]}</span>` : ''}${selected ? `<span class="meta">已选 ${takeCode(selected)}</span>` : ''}</div><div class="actions">${buttons}</div></div>
+    <div class="overview-detail-body"><div class="stage">${take && asset ? videoPlayer(shot, take, asset, art)
+      : art ? `<img src="${escapeHtml(mediaUrl(art.id))}" alt="${escapeHtml(shot.title)}参考图">`
+      : stagePlaceholder('暂无参考图和视频', '打开镜头可添加素材')}</div>
+      <div class="overview-detail-notes">${shotDetails(shot)}<div class="info-block overview-reference-info"><div class="info-label">参考图</div>
+      ${art ? `<a href="${escapeHtml(mediaUrl(art.id))}" target="_blank" rel="noopener">${escapeHtml(art.name)}</a>` : '<span class="description">未关联</span>'}</div></div></div></section>`;
+}
+
+function overviewView(): string {
+  const item = project!;
+  const timing = timedShots(item);
+  const total = timing.at(-1)?.end ?? 0;
+  if (!total) return noShots('生成草稿后，可在这里查看全片镜序和素材。');
+  const scenes = sceneGroups(timing);
+  const durationMs = total / item.fps * 1000;
+  const divisions = Math.min(6, Math.max(1, Math.floor(durationMs / 1000)));
+  const ruler = Array.from({ length: divisions + 1 }, (_, index) => {
+    const edge = index === 0 ? ' first' : index === divisions ? ' last' : '';
+    return `<span class="overview-tick${edge}" style="--start:${index / divisions * 100}%">${timecode(durationMs * index / divisions)}</span>`;
+  }).join('');
+  const sceneBands = scenes.map(({ scene, start, end, shots: clips }) =>
+    overviewShot({ shot: clips[0]!, start, end }, total, scene.title, escapeHtml(scene.title), 'overview-scene-band')).join('');
+  const clips = timing.map((part) => {
+    const { shot } = part;
+    return overviewShot(part, total, `${shot.id} · ${shot.title} · ${frameSeconds(shot.duration_frames)} 秒`,
+      `<strong>${escapeHtml(shot.id)}</strong><span>${escapeHtml(shot.title)}</span>`, 'overview-clip');
+  }).join('');
+  const references = timing.map((part) => {
+    const shot = part.shot;
+    const art = referenceImage(shot);
+    return overviewShot(part, total, `${shot.id} · ${art?.name ?? '缺参考图'}`, art
+      ? `<img src="${escapeHtml(mediaUrl(art.id))}" alt="" loading="lazy" decoding="async">`
+      : '<span>缺参考图</span>', 'overview-reference');
+  }).join('');
+  const review = timing.map((part) => {
+    const { shot } = part;
+    const take = shot.takes.at(-1);
+    return `<button type="button" class="overview-segment overview-review-button ${take ? `status-${statusClass(take.status)}` : ''}" style="${trackPosition(part.start, part.end, total)}"
+      data-action="overview-review" data-id="${escapeHtml(shot.id)}" ${take ? `data-take="${escapeHtml(take.id)}"` : ''} title="${escapeHtml(`${shot.id} · ${take ? `${takeCode(take)} ${statuses[take.status]}` : '未导入视频'}`)}">
+      ${take ? `${takeCode(take)} · ${statuses[take.status]}` : '无视频'}</button>`;
+  }).join('');
+  const cast = item.draft.characters.map((character) => {
+    const appearances = timing.filter(({ shot }) => shot.character_ids.includes(character.id));
+    return overviewTrack(character.name, appearances.map((part) => overviewShot(part, total,
+      `${character.name} · ${part.shot.id}`, escapeHtml(part.shot.id), 'overview-appearance')).join(''), 'cast');
+  }).join('');
+  const pending = timing.filter(({ shot }) => shot.takes.some((take) => take.status === 'pending')).length;
+  const selected = timing.filter(({ shot }) => shot.selected_take_id).length;
+  const jumpOptions = timing.map(({ shot }) => `<option value="${escapeHtml(shot.id)}" ${shot.id === selectedShotId ? 'selected' : ''}>${escapeHtml(`${shot.id} · ${shot.title}`)}</option>`).join('');
+  const width = overviewExpanded ? `${Math.max(1080, timing.length * 92 + 100)}px` : '100%';
+  return `<main class="overview" data-project="${escapeHtml(item.id)}"><div class="panel-heading overview-heading"><div><h1>${escapeHtml(item.title)}</h1>
+    <p class="overview-summary"><span>${item.draft.scenes.length} 场</span><span>${timing.length} 镜</span><span>${timecode(durationMs)}</span><span>${item.fps} fps</span><span>待审 ${pending} 镜</span><span>已选 ${selected} 镜</span></p></div>
+    <div class="overview-controls"><select id="overview-shot-jump" aria-label="按镜号定位">${jumpOptions}</select><div class="overview-zoom" aria-label="时间轴范围">
+      <button type="button" class="button button-small" data-action="overview-zoom" data-expanded="false" aria-pressed="${!overviewExpanded}">全览</button>
+      <button type="button" class="button button-small" data-action="overview-zoom" data-expanded="true" aria-pressed="${overviewExpanded}">展开</button></div></div></div>
+    <div class="overview-viewport" aria-label="全片时间轴" role="region" tabindex="0"><div class="overview-board" style="--overview-width:${width};--overview-grid:${100 / divisions}%">
+      ${overviewTrack('时间', ruler, 'ruler')}${overviewTrack('场次', sceneBands, 'scenes')}${overviewTrack('分镜', clips, 'clips')}${overviewTrack('参考图', references, 'references')}
+      ${overviewTrack('视频审查', review, 'reviews')}${overviewAudio(timing, total)}${cast}
+    </div></div>${overviewDetail(activeShot() ?? timing[0]!.shot)}</main>`;
+}
+
 function previewView(): string {
   const shot = activeShot();
   if (!shot) return noShots('生成草稿后，从分镜列表选择第一镜开始预演。');
@@ -380,8 +501,8 @@ function reviewView(): string {
   const art = referenceImage(shot);
   return `<div class="panel-heading editor-bar"><div class="heading-detail"><span class="shot-code">${escapeHtml(shot.id)}</span><h1>${escapeHtml(shot.title)}</h1>${take ? `<span class="pill status-${statusClass(take.status)}">${takeCode(take)} · ${statuses[take.status]}</span>` : ''}</div>
     <button type="button" class="button ${asset ? '' : 'button-primary'}" data-action="upload" data-kind="video">导入视频版本</button></div>
-    <div class="stage">${asset
-      ? `<video id="review-video" controls preload="metadata" playsinline data-asset="${escapeHtml(asset.id)}" src="${escapeHtml(mediaUrl(asset.id))}" ${art ? `poster="${escapeHtml(mediaUrl(art.id))}"` : ''} aria-label="${escapeHtml(shot.title)} ${takeCode(take!)}"></video>`
+    <div class="stage">${take && asset
+      ? videoPlayer(shot, take, asset, art)
       : stagePlaceholder('等待分镜视频', '导入这一镜的 MP4 开始审查')}</div>
     ${asset ? `<p class="media-filename">${escapeHtml(asset.name)}${asset.duration_ms ? ` · ${timecode(asset.duration_ms, true)}` : ''}</p>` : ''}`;
 }
@@ -451,6 +572,8 @@ function render(): void {
   const oldVideo = currentVideo();
   const priorTime = oldVideo?.currentTime ?? 0;
   const priorAsset = oldVideo?.dataset.asset;
+  const formerOverview = app.querySelector<HTMLElement>('.overview');
+  const overviewScroll = formerOverview?.querySelector('.overview-viewport')?.scrollLeft ?? 0;
   const formerWorkspace = app.querySelector<HTMLElement>('.workspace');
   const retainScroll = formerWorkspace?.dataset.view === `${project?.id}/${tab}/${selectedShotId}`;
   const formerMainScroll = formerWorkspace?.querySelector('main')?.scrollTop ?? 0;
@@ -462,8 +585,14 @@ function render(): void {
     app.innerHTML = '<main class="empty-state"><h1>从一个新故事开始</h1><p>写下剧情梗概，生成分镜草稿，再导入视频逐镜审查。</p><button type="button" class="button button-primary" data-action="new-project">新建项目</button></main>';
     return;
   }
-  const panel = { draft: draftView, preview: previewView, review: reviewView }[tab]();
-  app.innerHTML = `${projectBar()}<div class="workspace" data-view="${escapeHtml(`${project.id}/${tab}/${selectedShotId}`)}">${shotList()}<main class="main-panel">${panel}</main><aside class="inspector" id="inspector" aria-label="镜头属性">${inspectorBody()}</aside></div>`;
+  if (tab === 'overview') {
+    app.innerHTML = `${projectBar()}${overviewView()}`;
+    const viewport = app.querySelector('.overview-viewport');
+    if (viewport && formerOverview?.dataset.project === project.id) viewport.scrollLeft = overviewScroll;
+  } else {
+    const panel = { draft: draftView, preview: previewView, review: reviewView }[tab]();
+    app.innerHTML = `${projectBar()}<div class="workspace" data-view="${escapeHtml(`${project.id}/${tab}/${selectedShotId}`)}">${shotList()}<main class="main-panel">${panel}</main><aside class="inspector" id="inspector" aria-label="镜头属性">${inspectorBody()}</aside></div>`;
+  }
   for (const entry of app.querySelectorAll<HTMLDetailsElement>('details[data-group]')) {
     entry.open = groups.includes(entry.dataset.group);
   }
@@ -811,7 +940,24 @@ document.addEventListener('click', (event) => {
     case 'new-project': projectDialog.showModal(); break;
     case 'close-new-project': projectDialog.close(); break;
     case 'tab': switchTab(button.dataset.tab as Tab); break;
-    case 'shot': if (id) selection(id); break;
+    case 'shot':
+      if (id) {
+        selection(id);
+        if (tab === 'overview') app.querySelector<HTMLElement>('.overview-clip[aria-current=true]')?.focus({ preventScroll: true });
+      }
+      break;
+    case 'overview-zoom':
+      overviewExpanded = button.dataset.expanded === 'true';
+      render();
+      app.querySelector<HTMLElement>('[data-action=overview-zoom][aria-pressed=true]')?.focus({ preventScroll: true });
+      break;
+    case 'overview-edit':
+    case 'overview-review':
+      if (id) {
+        tab = action === 'overview-edit' ? 'draft' : 'review';
+        selection(id, button.dataset.take ?? null);
+      }
+      break;
     case 'take': selectedTakeId = id ?? null; render(); break;
     case 'generate-draft': void generateDraft(); break;
     case 'move-shot': moveShot(Number(button.dataset.step)); break;
@@ -855,6 +1001,14 @@ document.addEventListener('submit', (event) => {
 
 document.addEventListener('input', (event) => {
   if (event.target instanceof HTMLInputElement && event.target.id === 'preview-seek') preview.seek(event.target.valueAsNumber);
+});
+
+app.addEventListener('change', (event) => {
+  if (busy || !(event.target instanceof HTMLSelectElement) || event.target.id !== 'overview-shot-jump') return;
+  selection(event.target.value);
+  const clip = app.querySelector<HTMLElement>('.overview-clip[aria-current=true]');
+  clip?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  app.querySelector<HTMLElement>('#overview-shot-jump')?.focus({ preventScroll: true });
 });
 
 picker.addEventListener('change', (event) => {

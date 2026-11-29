@@ -7,5 +7,6 @@
 | R3 导入视频逐镜审查和交剪 | [网页审查](web/app.ts)、[项目](src/project.rs)的视频版本和时间点批注、[素材导出](src/media.rs)。[本地服务](src/server.rs)提供分段读取以跳播视频和下载 ZIP。 | 给 S05 导入两版，对 v01 在具体时间批注并标为返工，通过并选用 v02。重开检查两版状态，点击批注跳转，ZIP 包含所选版本及镜序清单。 |
 | R4 控制台与 Agent 共用项目 | [CLI](src/main.rs)输出单镜制作包并可导入、更新。[本地服务](src/server.rs)通过同一项目层处理网页操作，项目目录含 SQLite 数据库和媒体。 | 网页编辑后用 CLI 读取该镜，用 CLI 导入一版视频再到网页审查。基于过期修订写入会失败，[项目测试](src/project/tests.rs)验证状态完整保留。 |
 | R5 Rust 风格和提交规范 | [npm 脚本](package.json)、[依赖锁](package-lock.json)、[Rust 提交检查](.husky/pre-commit)、[提交信息检查](.husky/commit-msg)和 [Conventional Commits 配置](commitlint.config.mjs)。 | 运行 `npm run check`。通过 Git 提交分别验证自由格式消息被拒绝、`feat: ...` 可提交。 |
+| R6 像原分镜 HTML 一样总览全片和跳转逐镜检查 | [总览界面](web/app.ts)与[多轨时间轴布局](web/style.css)使用项目数据、计划帧数、音轨起点及实际音频时长。 | 打开《最后一盏灯》，扫描 30 秒六镜，核对分镜图、出场人物及两条重叠声音。展开并定位 S05，在总览播放最新版本，从视频审查轨进入同一版本，核对旧版选用结果。 |
 
 [Cargo 依赖](Cargo.toml)随以上职责引入。Axum、Tokio 与 Tower 服务支持本地路由和媒体跳播，rusqlite 支持跨入口持久化和事务，Serde 支持草稿与项目 JSON，Clap 支持 R4，ZIP 支持 R3。临时文件用于草稿隔离、流式导入和打包，UUID 用于镜头外关联对象和素材身份，libc 用于终止超时的草稿生成进程组。[示例媒体](demo/media/)用于 R2、R3 的流程验收。
