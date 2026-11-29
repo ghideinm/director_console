@@ -14,7 +14,7 @@ use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 use tower::ServiceExt;
-use tower_http::services::ServeFile;
+use tower_http::services::{ServeDir, ServeFile};
 
 use crate::media::{self, ImportOptions, Intake, MAX_UPLOAD_BYTES};
 use crate::project::{AssetKind, Change, Project, ProjectSummary, Store, StoreError};
@@ -57,8 +57,9 @@ impl IntoResponse for ApiError {
 
 pub async fn serve(store: Store, port: u16) -> anyhow::Result<()> {
     let web = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web");
+    let modules = web.join("dist/modules");
     anyhow::ensure!(
-        web.join("dist/app.js").is_file(),
+        web.join("dist/app.js").is_file() && modules.is_dir(),
         "前端未构建，请在项目根目录运行 npm run build:web"
     );
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
@@ -71,6 +72,7 @@ pub async fn serve(store: Store, port: u16) -> anyhow::Result<()> {
         .route_service("/", ServeFile::new(web.join("index.html")))
         .route_service("/style.css", ServeFile::new(web.join("style.css")))
         .route_service("/app.js", ServeFile::new(web.join("dist/app.js")))
+        .nest_service("/modules", ServeDir::new(modules))
         .route("/api/projects", get(list).post(create))
         .route("/api/projects/{id}", get(load))
         .route("/api/projects/{id}/draft", post(generate))

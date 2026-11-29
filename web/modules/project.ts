@@ -1,0 +1,84 @@
+export type Tab = 'overview' | 'draft' | 'preview' | 'review';
+export type AssetKind = 'image' | 'audio' | 'video';
+export type TakeStatus = 'pending' | 'approved' | 'changes_requested';
+
+export interface ProjectSummary { id: string; title: string; revision: number }
+export interface Entity { id: string; name: string; description: string }
+export interface Scene { id: string; title: string; location_id: string; description: string }
+interface Comment { id: string; at_ms: number; text: string }
+export interface Take {
+  id: string;
+  asset_id: string;
+  version: number;
+  status: TakeStatus;
+  comments: Comment[];
+}
+export interface Shot {
+  id: string;
+  scene_id: string;
+  title: string;
+  action: string;
+  camera: string;
+  duration_frames: number;
+  character_ids: string[];
+  reference_requirements: string[];
+  reference_asset_ids: string[];
+  takes: Take[];
+  selected_take_id: string | null;
+}
+export interface Draft { outline: string; characters: Entity[]; locations: Entity[]; scenes: Scene[]; shots: Shot[] }
+export interface Asset { id: string; kind: AssetKind; name: string; filename: string; duration_ms: number | null }
+interface AudioCue { id: string; asset_id: string; shot_id: string; offset_frames: number }
+export interface Project extends ProjectSummary { premise: string; fps: number; draft: Draft; assets: Asset[]; audio: AudioCue[] }
+export interface TimedShot { shot: Shot; start: number; end: number }
+interface SceneGroup { scene: Scene; shots: Shot[]; start: number; end: number }
+export type Change =
+  | { type: 'edit_draft'; draft: Draft }
+  | { type: 'update_project'; title: string; premise: string }
+  | { type: 'remove_reference'; shot_id: string; asset_id: string }
+  | { type: 'move_audio'; cue_id: string; offset_frames: number }
+  | { type: 'remove_audio'; cue_id: string }
+  | { type: 'set_take_status'; shot_id: string; take_id: string; status: TakeStatus }
+  | { type: 'select_take'; shot_id: string; take_id: string }
+  | { type: 'add_comment'; shot_id: string; take_id: string; at_ms: number; text: string };
+
+export function projectUrl(id: string): string {
+  return `/api/projects/${encodeURIComponent(id)}`;
+}
+
+export function mediaUrl(item: Project, assetId: string): string {
+  return `${projectUrl(item.id)}/media/${encodeURIComponent(assetId)}`;
+}
+
+export function assetById(item: Project, id: string): Asset | undefined {
+  return item.assets.find((item) => item.id === id);
+}
+
+export function referenceImage(item: Project, shot: Shot): Asset | undefined {
+  return shot.reference_asset_ids.map((id) => assetById(item, id)).find((item) => item?.kind === 'image');
+}
+
+export function timedShots(item: Project): TimedShot[] {
+  let start = 0;
+  return (item.draft?.shots ?? []).map((shot) => {
+    const end = start + shot.duration_frames;
+    const timing = { shot, start, end };
+    start = end;
+    return timing;
+  });
+}
+
+export function sceneGroups(item: Project, timing: TimedShot[]): SceneGroup[] {
+  const groups: SceneGroup[] = [];
+  for (const { shot, start, end } of timing) {
+    const tail = groups.at(-1);
+    if (tail?.scene.id === shot.scene_id) {
+      tail.shots.push(shot);
+      tail.end = end;
+      continue;
+    }
+    const scene = item.draft.scenes.find((scene) => scene.id === shot.scene_id);
+    if (scene) groups.push({ scene, shots: [shot], start, end });
+  }
+  return groups;
+}
