@@ -28,17 +28,11 @@ cargo run -- serve
 
 ```sh
 cargo run -- list
-cargo run -- show <项目ID> --shot S05
-cargo run -- import <项目ID> --revision <当前修订> --kind video --shot S05 /path/to/result.mp4
+cargo run -- show <项目ID> --shot S01
+cargo run -- import <项目ID> --revision <当前修订> --kind video --shot S01 /path/to/result.mp4
 ```
 
 单镜输出包含分镜要求、对应人物与场景、素材的绝对路径、所有视频版本和各版批注。Agent 据此制作并运行外部工作流，结果可在控制台或通过上述命令导回。同一个项目的网页与 CLI 共用修订号。读取全项目可省略 `--shot`，用 `cargo run -- apply --help` 查看修订入口。
-
-## 示例《最后一盏灯》
-
-在项目列表打开《最后一盏灯》，切到「有声预演」播放六镜和临时对白，切到「视频审查」检查 S05 的 v01 返工意见与 v02 选用结果。
-
-可用 [示例梗概](demo/story.txt) 创建一个新项目重跑。 [示例素材](demo/media/) 中有逐镜参考图、30 秒雨声和一条临时对白。导入雨声时选 S01、起点 0，导入对白时选 S06、起点约 1.17 秒。各镜 MP4 由分镜图在 FFmpeg 外部制作，包含镜头移动、灯光变化和临时声音，用于审查流程演示。S05 的两版有不同的起镜节奏。
 
 ## 检查
 
@@ -47,3 +41,5 @@ npm run check
 ```
 
 `pre-commit` 执行 Rustfmt 与 Clippy，`commit-msg` 执行 Conventional Commits 检查。各项功能、源码与验收步骤见 [需求对应表](REQUIREMENTS.md)。
+
+手动验收可以用 `cargo run -- --data-dir test-output/projects serve --port 7357` 启动独立实例。测试项目、临时素材和浏览器截图放在 `test-output/`，验收结束后清理该目录。
