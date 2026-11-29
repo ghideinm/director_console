@@ -7,7 +7,8 @@
     "prepare": "husky",
     "build:web": "tsc -p web/tsconfig.json",
     "check:rust": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings",
-    "check": "npm run build:web && npm run check:rust && cargo test --workspace"
+    "check": "npm run build:web && npm run check:rust && cargo test --workspace",
+    "test:e2e": "npm run build:web && cargo build && node tests/e2e.mjs"
   },
   "devDependencies": {
     "@commitlint/cli": "^20.1.0",

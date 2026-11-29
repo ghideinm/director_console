@@ -38,8 +38,11 @@ cargo run -- import <项目ID> --revision <当前修订> --kind video --shot S01
 
 ```sh
 npm run check
+npm run test:e2e
 ```
 
 `pre-commit` 执行 Rustfmt 与 Clippy，`commit-msg` 执行 Conventional Commits 检查。各项功能、源码与验收步骤见 [需求对应表](REQUIREMENTS.md)。
+
+`test:e2e` 需要 Node.js 22 或更新版本、Chrome 或 Chromium，以及 `ffmpeg`、`ffprobe` 和 `unzip`。可用 `CHROME_BIN` 指定浏览器可执行文件。它用随机本机端口和系统临时目录运行浏览器、项目和媒体，测试结束自动清理。测试用固定草稿数据验收总览、预演、逐镜审查和导出，可离线运行。
 
 手动验收可以用 `cargo run -- --data-dir test-output/projects serve --port 7357` 启动独立实例。测试项目、临时素材和浏览器截图放在 `test-output/`，验收结束后清理该目录。

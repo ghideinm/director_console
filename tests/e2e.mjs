@@ -1,0 +1,235 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { BrowserPage, chromeExecutable, launch, retry } from './browser.mjs';
+
+const exec = promisify(execFile);
+const root = fileURLToPath(new URL('..', import.meta.url));
+const target = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target');
+const binary = join(target, 'debug', 'director-console');
+const title = '浏览器验收项目';
+const note = '请核对这一帧的构图。';
+const signals = new AbortController();
+const signal = signals.signal;
+
+const shotFixture = (id, name) => ({
+  id, scene_id: 'A01', title: name, action: '打开资料', camera: '固定机位',
+  duration_frames: 36, character_ids: ['C01'], reference_requirements: ['示意画面'],
+});
+const draft = {
+  outline: '操作者在工作台核对两份资料。',
+  characters: [{ id: 'C01', name: '操作者', description: '工作台的使用者' }],
+  locations: [{ id: 'L01', name: '工作台', description: '资料存放处' }],
+  scenes: [{ id: 'A01', title: '核对资料', location_id: 'L01', description: '两次操作' }],
+  shots: [shotFixture('S01', '查阅资料'), shotFixture('S02', '收起资料')],
+};
+
+async function generateMedia(directory, env) {
+  const paths = {
+    firstImage: join(directory, 'S01.png'),
+    secondImage: join(directory, 'S02.png'),
+    audio: join(directory, 'preview.wav'),
+    firstVideo: join(directory, 'S01-v01.mp4'),
+    secondVideo: join(directory, 'S01-v02.mp4'),
+  };
+  const generate = (...args) => exec('ffmpeg', ['-v', 'error', '-nostdin', ...args], {
+    env, signal, timeout: 12_000,
+  });
+  for (const [color, output] of [['blue', paths.firstImage], ['green', paths.secondImage]]) {
+    await generate('-f', 'lavfi', '-i', `color=c=${color}:s=160x90`, '-frames:v', '1', '-threads', '1', output);
+  }
+  await generate('-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2.5', paths.audio);
+  for (const [color, output] of [['blue', paths.firstVideo], ['green', paths.secondVideo]]) {
+    await generate('-f', 'lavfi', '-i', `color=c=${color}:s=160x90:r=24:d=1.5`,
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads', '1', '-movflags', '+faststart', output);
+  }
+  return paths;
+}
+
+async function json(url, options = {}) {
+  const response = await fetch(url, { ...options, signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) });
+  if (!response.ok) throw new Error(`${response.status} ${url}: ${await response.text()}`);
+  return response.json();
+}
+
+async function prepareProject(page, base) {
+  await page.send('Page.navigate', { url: base });
+  await page.until(`document.querySelector('.empty-state') && !document.querySelector('#work-status').textContent`, '空项目页');
+  assert.deepEqual(await json(`${base}/api/projects`), []);
+  await page.click('.empty-state [data-action="new-project"]');
+  await page.evaluate(`(() => {
+    const form = document.querySelector('#create-project');
+    form.elements.title.value = ${JSON.stringify(title)};
+    form.elements.premise.value = '操作者核对资料。';
+    form.requestSubmit();
+  })()`);
+  const id = await page.until(`localStorage.getItem('director-console.project')`, '保存新项目');
+  const url = `${base}/api/projects/${id}`;
+  const created = await json(url);
+  assert.equal(created.title, title);
+  assert.deepEqual(created.draft.shots, []);
+  // Use the same API as the live UI to save a fixed draft without invoking Codex.
+  await json(`${url}/changes`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expected_revision: created.revision, change: { type: 'set_draft', draft } }),
+  });
+  await page.send('Page.reload');
+  await page.until(`document.querySelectorAll('.overview-clip').length === 2`, '总览显示两镜');
+  const summary = await page.evaluate(`document.querySelector('.overview-summary').textContent`);
+  assert.match(summary, /2 镜/);
+  assert.match(summary, /00:03/);
+  assert.match(await page.evaluate(`document.querySelector('.overview-cast .overview-label').textContent`), /操作者/);
+  return url;
+}
+
+async function verifyPreview(page, media) {
+  await page.click('[data-action="tab"][data-tab="preview"]');
+  await page.until(`document.querySelector('#preview-shot')?.textContent === 'S01'`, '预演首镜');
+  await page.upload('image', media.firstImage);
+  await page.until(`document.querySelector('#preview-image')?.naturalWidth === 160`, '解码首镜参考图');
+  await page.upload('audio', media.audio);
+  await page.until(`document.querySelector('.cue-name')?.textContent === 'preview.wav'`, '导入预演音轨');
+  await page.click('.shot-item[data-id="S02"]');
+  await page.upload('image', media.secondImage);
+  const secondImage = await page.until(`document.querySelector('#preview-image')?.naturalWidth === 160 && document.querySelector('#preview-image').src`, '解码第二镜参考图');
+  await page.click('[data-action="tab"][data-tab="overview"]');
+  await page.until(`document.querySelectorAll('.overview-reference img').length === 2 && document.querySelector('.overview-audio-clip')?.textContent === 'preview.wav'`, '总览显示参考图和音轨');
+  await page.click('.overview-clip[data-id="S01"]');
+  await page.click('[data-action="tab"][data-tab="preview"]');
+  await page.evaluate(`(() => {
+    window.e2eAudio = [];
+    const start = AudioBufferSourceNode.prototype.start;
+    AudioBufferSourceNode.prototype.start = function (...args) {
+      start.apply(this, args);
+      window.e2eAudio.push({ length: this.buffer.duration, played: args[2] });
+    };
+  })()`);
+  await page.click('#preview-play');
+  const audio = await page.until(`window.e2eAudio[0]`, 'Web Audio 播放已导入的音频');
+  assert.equal(audio.length, 2.5);
+  assert.equal(audio.played, 2.5);
+  await page.until(`document.querySelector('#preview-shot')?.textContent === 'S02' && document.querySelector('#preview-image')?.src === ${JSON.stringify(secondImage)}`, '预演切到第二镜');
+  await page.click('[data-action="tab"][data-tab="review"]');
+  await page.click('.shot-item[data-id="S01"]');
+}
+
+async function verifyReview(page, media) {
+  await page.upload('video', media.firstVideo);
+  await page.until(`document.querySelector('#review-video')?.readyState >= 2`, '播放 v01');
+  await page.evaluate(`document.querySelector('#review-video').play()`);
+  await page.until(`document.querySelector('#review-video')?.currentTime > 0.1`, 'v01 播放时间前进');
+  await page.evaluate(`(() => {
+    const video = document.querySelector('#review-video');
+    video.pause();
+    video.currentTime = 0.625;
+  })()`);
+  await page.until(`document.querySelector('#review-clock')?.value === '00:00.625' && !document.querySelector('#review-video').seeking`, '定位批注时间');
+  await page.evaluate(`(() => {
+    const form = document.querySelector('form[data-form="comment"]');
+    form.elements.text.value = ${JSON.stringify(note)};
+    form.requestSubmit();
+  })()`);
+  await page.until(`document.querySelector('.note p')?.textContent === ${JSON.stringify(note)}`, '保存批注');
+  await page.click('[data-action="take-status"][data-status="changes_requested"]');
+  await page.until(`document.querySelector('[data-status="changes_requested"][aria-pressed="true"]')`, 'v01 标记返工');
+  await page.upload('video', media.secondVideo);
+  await page.until(`document.querySelector('.take-button[aria-current="true"] .take-id')?.textContent === 'v02'`, 'v02 独立版本');
+  assert.equal(await page.evaluate(`document.querySelectorAll('.note').length`), 0);
+  await page.click('[data-action="take-status"][data-status="approved"]');
+  await page.click('[data-action="select-take"]');
+  await page.until(`document.querySelector('[data-action="select-take"]:disabled')?.textContent === '已选用'`, '选用通过的 v02');
+
+  await page.send('Page.reload');
+  await page.until(`document.querySelector('.overview-review-button[data-id="S01"]')?.textContent.includes('v02 · 通过')`, '重开后总览保留通过状态');
+  await page.click('.overview-review-button[data-id="S01"]');
+  await page.until(`document.querySelector('.take-button[aria-current="true"]')?.textContent.includes('选用')`, '审查页定位已选版本');
+  await page.click('.take-list li:nth-child(1) .take-button');
+  assert.match(await page.evaluate(`document.querySelector('.take-button[aria-current="true"]').textContent`), /返工/);
+  assert.equal(await page.evaluate(`document.querySelector('.note p').textContent`), note);
+  assert.equal(await page.evaluate(`document.querySelector('.note-time').textContent`), '00:00.625');
+  await page.click('.note-time');
+  await page.until(`document.querySelector('#review-video')?.currentTime === 0.625`, '点击批注跳回原时间');
+}
+
+async function verifyExport(page, directory, media, env) {
+  const downloads = join(directory, 'downloads');
+  await mkdir(downloads);
+  await page.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
+  await page.click('a[download]');
+  const filename = await retry(async () => (await readdir(downloads)).find((entry) => entry === 'director-edit.zip'), '下载剪辑 ZIP', signal);
+  const archive = join(downloads, filename);
+  const extract = async (entry) => (await exec('unzip', ['-p', archive, entry], {
+    env, signal, timeout: 10_000, encoding: 'buffer',
+  })).stdout;
+  const manifest = JSON.parse(await extract('edit-list.json'));
+  assert.equal(manifest.title, title);
+  assert.equal(manifest.fps, 24);
+  assert.deepEqual(manifest.shots.map((shot) => [shot.shot_id, shot.planned_start_frame, shot.planned_duration_frames, shot.selected_version]),
+    [['S01', 0, 36, 2], ['S02', 36, 36, null]]);
+  assert.equal(manifest.shots[1].file, null);
+  assert.equal(manifest.shots[0].video_duration_ms, 1500);
+  assert.deepEqual(await extract(manifest.shots[0].file), await readFile(media.secondVideo));
+}
+
+async function run() {
+  const directory = await mkdtemp(join(tmpdir(), 'director-console-e2e-'));
+  const env = { ...process.env, TMPDIR: directory };
+  const browserEnv = { ...env, XDG_CONFIG_HOME: join(directory, 'config'), XDG_CACHE_HOME: join(directory, 'cache') };
+  let server;
+  let browser;
+  let page;
+  try {
+    const executable = await chromeExecutable();
+    const media = await generateMedia(directory, env);
+    server = launch(binary, ['--data-dir', join(directory, 'projects'), 'serve', '--port', '0'], env);
+    const base = await server.ready(/(http:\/\/127\.0\.0\.1:\d+)/, 'stdout', signal);
+    const flags = ['--headless', '--disable-gpu', '--no-first-run', '--disable-breakpad',
+      '--autoplay-policy=no-user-gesture-required', '--remote-debugging-port=0',
+      `--user-data-dir=${join(directory, 'browser-profile')}`];
+    if (process.getuid?.() === 0) flags.push('--no-sandbox');
+    browser = launch(executable, [...flags, 'about:blank'], browserEnv);
+    const port = await browser.ready(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/, 'stderr', signal);
+    const tabs = await json(`http://127.0.0.1:${port}/json/list`);
+    const tab = tabs.find((entry) => entry.type === 'page');
+    assert(tab?.webSocketDebuggerUrl, 'Chrome 没有打开测试标签页');
+    page = new BrowserPage(tab.webSocketDebuggerUrl, signal);
+    await page.connect();
+    const project = await prepareProject(page, base);
+    await verifyPreview(page, media);
+    await verifyReview(page, media);
+    await verifyExport(page, directory, media, env);
+    const saved = await json(project);
+    assert.equal(saved.assets.length, 5);
+    assert.deepEqual(page.exceptions, [], '浏览器运行异常');
+  } finally {
+    try {
+      page?.close();
+    } finally {
+      const results = await Promise.allSettled([browser?.stop(), server?.stop()]);
+      await rm(directory, { recursive: true, force: true, maxRetries: 4 });
+      for (const result of results) {
+        if (result.status === 'rejected') throw result.reason;
+      }
+    }
+  }
+}
+
+for (const [name, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+  process.on(name, () => {
+    process.exitCode = code;
+    signals.abort(new Error(`收到 ${name}，正在清理端到端测试`));
+  });
+}
+
+try {
+  await run();
+  signal.throwIfAborted();
+  console.log('项目创建、总览、有声预演、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
+} catch (error) {
+  console.error(signal.aborted ? signal.reason.message : error);
+  process.exitCode ||= 1;
+}
