@@ -476,10 +476,13 @@ function render(): void {
   if (video) {
     if (priorAsset === video.dataset.asset && priorTime > 0) video.currentTime = priorTime;
     video.addEventListener('timeupdate', () => {
+      if (!video.isConnected) return;
       const output = document.querySelector<HTMLOutputElement>('#review-clock');
       if (output) output.value = timecode(video.currentTime * 1000, true);
     });
-    video.addEventListener('error', () => notify('浏览器无法播放这个视频。请试试 H.264 编码的 MP4。', true));
+    video.addEventListener('error', () => {
+      if (video.isConnected) notify('浏览器无法播放这个视频。请试试 H.264 编码的 MP4。', true);
+    });
   }
 }
 
