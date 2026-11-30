@@ -270,8 +270,8 @@ small { font-size: 12px; }
 .description { color: var(--secondary); white-space: pre-wrap; overflow-wrap: anywhere; }
 .muted { color: var(--muted); }
 .empty-text { color: var(--muted); font-size: 13px; }
-.empty-state { min-height: min(58vh, 540px); display: grid; justify-items: center; align-content: center; text-align: center; padding: 28px; gap: 12px; }
-.empty-state p { color: var(--muted); max-width: 40ch; }
+:is(.empty-state, .file-entry) { min-height: min(58vh, 540px); display: grid; justify-items: center; align-content: center; text-align: center; padding: 28px; gap: 12px; }
+:is(.empty-state, .file-entry) p { color: var(--muted); max-width: 40ch; }
 .pill { min-height: 23px; font-size: 12px; border-radius: 4px; padding: 2px 6px; background: #29313a; color: var(--secondary); }
 .status-pending { color: var(--accent); }
 .status-approved { color: var(--approved); }

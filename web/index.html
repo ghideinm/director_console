@@ -4,10 +4,15 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>导演台</title>
-    <link rel="stylesheet" href="/style.css">
-    <script type="module" src="/app.js"></script>
+    <link rel="stylesheet" href="./style.css">
   </head>
   <body>
+    <main id="file-entry" class="file-entry" hidden>
+      <h1>通过本地服务打开导演台</h1>
+      <p>导演台从本地服务读取项目、参考图和视频。</p>
+      <a class="button button-primary" href="http://127.0.0.1:7356/">打开导演台</a>
+      <p>若连接失败，请在项目目录运行 <code>cargo run -- serve</code>。</p>
+    </main>
     <header class="app-header">
       <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>导演台</span></div>
       <div class="header-divider"></div>
@@ -35,5 +40,13 @@
         <a id="reference-preview-original" class="button button-small" target="_blank" rel="noopener">打开原图</a>
       </div>
     </dialog>
+    <script>
+      if (location.protocol === 'file:') {
+        document.querySelector('.app-header').hidden = true;
+        document.querySelector('#file-entry').hidden = false;
+      } else {
+        import('/app.js');
+      }
+    </script>
   </body>
 </html>

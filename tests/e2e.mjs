@@ -56,9 +56,23 @@ async function json(url, options = {}) {
   return response.json();
 }
 
+async function verifyFileEntry(page) {
+  await page.send('Page.navigate', { url: new URL('../web/index.html', import.meta.url).href });
+  const entry = await page.until(`(() => {
+    const hint = document.querySelector('#file-entry');
+    if (location.protocol !== 'file:' || !hint?.getClientRects().length) return false;
+    return {
+      href: hint.querySelector('a')?.href,
+      appVisible: Boolean(document.querySelector('.app-header')?.getClientRects().length),
+    };
+  })()`, '从文件打开时显示启动提示');
+  assert.deepEqual(entry, { href: 'http://127.0.0.1:7356/', appVisible: false });
+}
+
 async function prepareProject(page, base) {
   await page.send('Page.navigate', { url: base });
   await page.until(`document.querySelector('.empty-state') && !document.querySelector('#work-status').textContent`, '空项目页');
+  assert.equal(await page.evaluate(`Boolean(document.querySelector('#file-entry')?.getClientRects().length)`), false);
   assert.deepEqual(await json(`${base}/api/projects`), []);
   await page.click('.empty-state [data-action="new-project"]');
   await page.evaluate(`(() => {
@@ -320,6 +334,7 @@ async function run() {
     assert(tab?.webSocketDebuggerUrl, 'Chrome 没有打开测试标签页');
     page = new BrowserPage(tab.webSocketDebuggerUrl, signal);
     await page.connect();
+    await verifyFileEntry(page);
     const project = await prepareProject(page, base);
     await verifyOverviewZoom(page);
     const alternateReference = await verifyPreview(page, media);
