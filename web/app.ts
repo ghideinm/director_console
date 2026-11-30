@@ -70,9 +70,9 @@ let editConflict: EditConflict | null = null;
 
 function shots(): Shot[] { return project?.draft?.shots ?? []; }
 
-function hasDraft(): boolean {
-  if (!project) return false;
-  const { outline, shots, scenes, locations, characters } = project.draft;
+function hasDraft(item = project): boolean {
+  if (!item) return false;
+  const { outline, shots, scenes, locations, characters } = item.draft;
   return !!(outline.trim() || shots.length || scenes.length || locations.length || characters.length);
 }
 
@@ -548,8 +548,10 @@ function generateDraft(): Promise<void> {
   if (!project || hasDraft()) return Promise.resolve();
   const input = app.querySelector<HTMLFormElement>('form[data-form=project]');
   if (input && !input.reportValidity()) return Promise.resolve();
-  if (!confirmLeavingEditors(input ?? undefined)) return Promise.resolve();
   const base = project;
+  const fields = input ? new FormData(input) : null;
+  const desired = { type: 'update_project' as const, title: fields ? formValue(fields, 'title') : base.title,
+    premise: fields ? formValue(fields, 'premise') : base.premise };
   const showFailure = (message: string) => {
     draftFailure = message ? { projectId: base.id, message } : null;
     const notice = app.querySelector<HTMLElement>('[data-draft-error]');
@@ -558,19 +560,16 @@ function generateDraft(): Promise<void> {
       notice.hidden = !message;
     }
   };
-  return work('正在生成草稿…', async () => {
+  const attempt = (snapshot: Project, change: typeof desired): RevisionWrite => async (revision) => {
     showFailure('');
-    let item = base;
+    let item = snapshot;
     try {
-      if (input) {
-        const fields = new FormData(input);
-        const title = formValue(fields, 'title');
-        const premise = formValue(fields, 'premise');
-        if (title !== item.title || premise !== item.premise) {
-          const change: Change = { type: 'update_project', title, premise };
-          item = await request<Project>(`${projectUrl(item.id)}/changes`, 'POST', { expected_revision: item.revision, change });
-          setProject(item);
-        }
+      if (change.title !== item.title || change.premise !== item.premise) {
+        item = await request<Project>(`${projectUrl(item.id)}/changes`, 'POST', { expected_revision: revision, change });
+      }
+      if (item !== project) {
+        setProject(item);
+        edit.form = app.querySelector<HTMLFormElement>('form[data-form=project]') ?? undefined;
       }
       const drafted = await request<Project>(`${projectUrl(item.id)}/draft`, 'POST', { expected_revision: item.revision });
       setProject(drafted);
@@ -579,7 +578,16 @@ function generateDraft(): Promise<void> {
       if (error instanceof HttpError && error.status === 409) throw error;
       showFailure(error instanceof Error ? error.message : String(error));
     }
-  });
+  };
+  const edit: ProjectEdit = {
+    base, label: '正在生成草稿…', form: input ?? undefined,
+    rebase: (latest) => {
+      if (hasDraft(latest)) return null;
+      const merged = rebaseChange(base, desired, latest);
+      return merged?.type === 'update_project' && merged.premise === desired.premise ? attempt(latest, merged) : null;
+    },
+  };
+  return submitEdit(edit, attempt(base, desired));
 }
 
 function chooseFile(kind: AssetKind, batchId?: string): void {

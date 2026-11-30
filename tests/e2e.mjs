@@ -161,9 +161,10 @@ async function prepareProject(page, base, dataDir, codex) {
   await page.until(`document.querySelector('.empty-state') && !document.querySelector('#work-status').textContent`, '空项目页');
   assert.equal(await page.evaluate(`Boolean(document.querySelector('#file-entry')?.getClientRects().length)`), false);
   assert.deepEqual(await json(`${base}/api/projects`), []);
-  const url = await createProject(page, base, '.empty-state [data-action="new-project"]', title);
+  const draftTitle = '浏览器验收项目暂定名';
+  const url = await createProject(page, base, '.empty-state [data-action="new-project"]', draftTitle);
   const created = await json(url);
-  assert.equal(created.title, title);
+  assert.equal(created.title, draftTitle);
   assert.deepEqual(created.draft.shots, []);
   assert.deepEqual(created.custom_tracks, []);
   const generate = '[data-action="generate-draft"]';
@@ -171,15 +172,30 @@ async function prepareProject(page, base, dataDir, codex) {
   const premise = '操作者打开工作台上两张封好的资料卡，核对后按原样收好。';
   await page.evaluate(`(() => {
     const input = document.querySelector('form[data-form="project"] [name="premise"]');
+    window.e2eDraftPremise = input;
     input.value = ${JSON.stringify(premise)};
     input.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
+  const renamed = await json(`${url}/changes`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expected_revision: created.revision, change: { type: 'update_project', title, premise: created.premise } }),
+  });
   await page.click(generate);
+  const conflictRetry = '.edit-conflict:not([hidden]) [data-action="edit-conflict-retry"]:not(:disabled)';
+  await page.until(`document.querySelector(${JSON.stringify(conflictRetry)})`, '草稿生成遇到并发改名时允许保留输入后重试');
+  assert.deepEqual(await page.evaluate(`(() => {
+    const input = document.querySelector('form[data-form="project"] [name="premise"]');
+    return { sameInput: input === window.e2eDraftPremise, value: input.value };
+  })()`), { sameInput: true, value: premise });
+  assert.deepEqual(await codex.calls(), [], '处理梗概修订冲突前没有调用 Codex');
+  assert.deepEqual(await json(url), renamed);
+  await page.click(conflictRetry);
   const message = await page.until(`!document.querySelector('#work-status').textContent
     && document.querySelector(${JSON.stringify(failure)})?.textContent.trim()`, '损坏草稿返回持续可见的错误');
   assert.match(message, /草稿格式无效/);
   const failed = await json(url);
-  assert.deepEqual(failed, { ...created, revision: created.revision + 1, premise });
+  assert.deepEqual(failed, { ...renamed, revision: renamed.revision + 1, premise });
+  assert.equal(await page.evaluate(`document.querySelector('form[data-form="project"] [name="title"]').value`), title);
   assert.equal(await page.evaluate(`document.querySelector('form[data-form="project"] [name="premise"]').value`), premise);
   const attempts = await codex.calls();
   assert.equal(attempts.length, 1);
