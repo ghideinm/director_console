@@ -4,6 +4,7 @@ import { EditorDrafts } from './modules/editor-drafts.js';
 import { checkSelectedExport, downloadSelectedExport } from './modules/export.js';
 import { bindGenerationEditor, generationView, readGenerationBatch } from './modules/generation.js';
 import { bindOverviewMarkers, overviewView, zoomOverview } from './modules/overview.js';
+import { showOverviewPosition } from './modules/overview-position.js';
 import { audioPanel, Preview, previewView } from './modules/preview.js';
 import { assetById, projectUrl, sceneGroups, timedShots } from './modules/project.js';
 import type { Asset, AssetKind, Change, CustomTrackEntry, Draft, Entity, Project, ProjectSummary, Scene, Shot, Tab, Take, TakeStatus } from './modules/project.js';
@@ -35,6 +36,7 @@ let selectedTakeId: string | null = null;
 let selectedBatchId: string | null = null;
 let overviewZoom = 0;
 let overviewScroll = 0;
+let overviewFrame: number | null = null;
 let timelineTarget: TimelineTarget | null = null;
 let timelineTrigger: HTMLButtonElement | undefined;
 let releaseTimelinePreview: (() => void) | undefined;
@@ -219,6 +221,7 @@ function setProject(item: Project): void {
     selectedBatchId = null;
     overviewZoom = 0;
     overviewScroll = 0;
+    overviewFrame = null;
     timelineTarget = timelineReturn = null;
     tab = item.draft.shots.length ? 'overview' : 'draft';
   }
@@ -266,8 +269,35 @@ function selection(id: string, takeId: string | null = null): boolean {
   selectedShotId = id;
   selectedTakeId = takeId;
   preview.frame = timedShots(project!).find(({ shot }) => shot.id === id)?.start ?? 0;
+  if (tab === 'overview') overviewFrame = preview.frame;
   render();
   return true;
+}
+
+function paintOverviewPosition(frame: number | null, reveal = false): boolean {
+  if (!project || tab !== 'overview') return false;
+  const timing = timedShots(project);
+  const total = timing.at(-1)?.end ?? 0;
+  if (!total) return false;
+  const fallback = timing.find(({ shot }) => shot.id === selectedShotId)?.start ?? 0;
+  const at = Math.max(0, Math.min(total - 1, Math.floor(frame ?? fallback)));
+  const part = timing.find(({ end }) => at < end)!;
+  overviewFrame = at;
+  showOverviewPosition(app, at, total, project.fps, part.shot.id, reveal);
+  const jump = app.querySelector<HTMLSelectElement>('#overview-shot-jump');
+  if (jump) jump.value = part.shot.id;
+  return true;
+}
+
+function seekOverview(frame: number, reveal = false): boolean {
+  if (!project || !Number.isFinite(frame)) return false;
+  if (!timelineTarget) {
+    const timing = timedShots(project);
+    const at = timing.find(({ end }) => frame < end) ?? timing.at(-1);
+    if (!at || (at.shot.id !== selectedShotId && !selection(at.shot.id))) return false;
+    preview.frame = Math.max(at.start, Math.min(at.end - 1, frame));
+  }
+  return paintOverviewPosition(frame, reveal);
 }
 
 function projectBar(): string {
@@ -480,6 +510,7 @@ function render(): void {
     const viewport = app.querySelector('.overview-viewport');
     if (viewport) viewport.scrollLeft = overviewScroll;
     releaseOverviewMarkers = bindOverviewMarkers(app);
+    paintOverviewPosition(overviewFrame);
     const inspector = app.querySelector<HTMLElement>('.timeline-panel');
     if (inspector) {
       releaseTimelinePreview = bindCustomTrackEditor(inspector, project);
@@ -628,6 +659,12 @@ function openTimeline(target: TimelineTarget, trigger?: HTMLButtonElement): bool
   const shot = shots().find((item) => item.id === shotId);
   if (shot) {
     preview.frame = timedShots(project).find((part) => part.shot.id === shot.id)?.start ?? 0;
+    if (trigger && !trigger.closest('.timeline-panel')) {
+      const audio = target.kind === 'audio' ? project.audio.find((cue) => cue.id === target.id) : undefined;
+      const mark = target.kind === 'custom' ? project.custom_tracks.find((track) => track.id === target.id)
+        ?.entries.find((entry) => entry.id === target.entryId) : undefined;
+      overviewFrame = preview.frame + (audio?.offset_frames ?? mark?.offset_frames ?? 0);
+    }
     selectedShotId = shot.id;
     selectedTakeId = target.kind === 'review' ? target.entryId ?? shot.takes.at(-1)?.id ?? null : null;
   }
@@ -779,7 +816,7 @@ function submitEditor(form: HTMLFormElement): void {
     if (kind === 'new-entity') {
       const entity = { id: nextId(draft[collection], collection === 'characters' ? 'C' : 'L'), ...properties };
       draft[collection].push(entity);
-      if (tab === 'overview') focus = { timeline: collection === 'characters' ? { kind: 'cast', id: entity.id } : { kind: 'scenes' } };
+      if (tab === 'overview') focus = { timeline: { kind: collection === 'characters' ? 'cast' : 'location', id: entity.id } };
     }
     else {
       const entity = draft[collection].find((item) => item.id === id);
@@ -1066,11 +1103,12 @@ app.addEventListener('wheel', (event) => {
 
 app.addEventListener('change', (event) => {
   if (busy || !(event.target instanceof HTMLSelectElement) || event.target.id !== 'overview-shot-jump') return;
-  if (editConflict) { event.target.value = selectedShotId ?? ''; return; }
-  const moved = timelineTarget ? openTimeline({ kind: 'shot', id: event.target.value }) : selection(event.target.value);
-  if (!moved) { event.target.value = selectedShotId ?? ''; return; }
-  const clip = app.querySelector<HTMLElement>('.overview-clip[aria-current=true]');
-  clip?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  const id = event.target.value;
+  const part = project && timedShots(project).find(({ shot }) => shot.id === id);
+  if (editConflict || !part || !seekOverview(part.start, true)) {
+    paintOverviewPosition(overviewFrame);
+    return;
+  }
   app.querySelector<HTMLElement>('#overview-shot-jump')?.focus({ preventScroll: true });
 });
 
@@ -1081,11 +1119,9 @@ app.addEventListener('click', (event) => {
   const { left, width } = ruler.getBoundingClientRect();
   const timing = timedShots(project);
   const end = timing.at(-1)?.end ?? 0;
-  const frame = Math.max(0, Math.min(end - 1, Math.floor((event.clientX - left) / width * end)));
-  const shot = timing.find((entry) => entry.end > frame)?.shot;
-  if (!shot) return;
-  const moved = timelineTarget ? openTimeline({ kind: 'shot', id: shot.id }) : selection(shot.id);
-  if (moved) preview.frame = frame;
+  if (!width || !end) return;
+  const frame = Math.floor((event.clientX - left) / width * end);
+  if (seekOverview(frame)) app.querySelector<HTMLElement>('[data-timeline-ruler]')?.focus({ preventScroll: true });
 });
 
 picker.addEventListener('change', (event) => {
@@ -1100,8 +1136,23 @@ picker.addEventListener('change', (event) => {
   });
 });
 
+function overviewKeyboardPosition(event: KeyboardEvent): boolean {
+  if (tab !== 'overview' || !project || !(event.target instanceof Element) || !event.target.matches('[data-timeline-ruler]')) return false;
+  const current = overviewFrame ?? 0;
+  const total = timedShots(project).at(-1)?.end ?? 0;
+  const keys: Record<string, number> = {
+    ArrowLeft: current - 1, ArrowDown: current - 1, ArrowRight: current + 1, ArrowUp: current + 1,
+    Home: 0, End: total - 1, PageDown: current - project.fps, PageUp: current + project.fps,
+  };
+  if (!Object.hasOwn(keys, event.key)) return false;
+  event.preventDefault();
+  if (seekOverview(keys[event.key], true)) app.querySelector<HTMLElement>('[data-timeline-ruler]')?.focus({ preventScroll: true });
+  return true;
+}
+
 document.addEventListener('keydown', (event) => {
   if (busy || editConflict || !project || tab === 'generation' || document.querySelector('dialog[open]') || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+  if (overviewKeyboardPosition(event)) return;
   if (tab === 'overview' && timelineTarget) {
     if (event.key === 'Escape') closeTimeline();
     return;

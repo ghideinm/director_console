@@ -7,7 +7,7 @@ import { referencesPanel } from './references.js';
 import { reviewPanel, videoPlayer } from './review.js';
 import { escapeHtml, takeCode } from './view.js';
 
-export type TimelineKind = 'add' | 'scenes' | 'shots' | 'references' | 'reviews' | 'sounds'
+export type TimelineKind = 'add' | 'locations' | 'scenes' | 'characters' | 'shots' | 'references' | 'reviews' | 'sounds'
   | 'scene' | 'shot' | 'batch' | 'reference' | 'review' | 'audio' | 'cast' | 'custom' | 'location';
 
 export interface TimelineTarget {
@@ -25,7 +25,7 @@ interface DraftEditors {
 }
 
 const labels: Record<TimelineKind, string> = {
-  add: '添加', scenes: '场次', shots: '分镜', references: '参考图', reviews: '视频审查', sounds: '声音',
+  add: '添加', locations: '场景', scenes: '场次', characters: '人物', shots: '分镜', references: '参考图', reviews: '视频审查', sounds: '声音',
   scene: '场次', shot: '分镜', batch: '生成批次', reference: '参考图', review: '视频审查',
   audio: '声音', cast: '人物', custom: '自定义轨道', location: '场景',
 };
@@ -47,9 +47,19 @@ function list(items: string[]): string {
 }
 
 function group(project: Project, kind: TimelineKind, shot: Shot | undefined): string | undefined {
+  if (kind === 'locations') {
+    return timelineButton('timeline-create', 'location', '添加场景') +
+      list(project.draft.locations.map((location) => timelineButton('timeline-open', 'location', location.name, { id: location.id })));
+  }
   if (kind === 'scenes') {
+    const scheduled = new Set(project.draft.shots.map((item) => item.scene_id));
     return timelineButton('timeline-create', 'scene', '添加场次') +
-      list(project.draft.scenes.map((scene) => timelineButton('timeline-open', 'scene', scene.title, { id: scene.id })));
+      list(project.draft.scenes.map((scene) => timelineButton('timeline-open', 'scene',
+        scheduled.has(scene.id) ? scene.title : `${scene.title} · 未排分镜`, { id: scene.id })));
+  }
+  if (kind === 'characters') {
+    return timelineButton('timeline-create', 'cast', '添加人物') +
+      list(project.draft.characters.map((person) => timelineButton('timeline-open', 'cast', person.name, { id: person.id })));
   }
   if (kind === 'sounds') {
     return (shot ? timelineButton('timeline-create', 'audio', `给 ${shot.id} 添加声音`, { shotId: shot.id }) : '') +
@@ -81,7 +91,7 @@ function imagePreview(project: Project, shot: Shot, entryId?: string): string {
 
 function actor(project: Project, target: TimelineTarget, editors: DraftEditors): string {
   const person = project.draft.characters.find((item) => item.id === target.id);
-  if (!person) return editors.entity('characters');
+  if (!person || !project.draft.shots.length) return editors.entity('characters', person);
   const shot = project.draft.shots.find((item) => item.id === target.shotId);
   const appearances = project.draft.shots.filter((item) => item.character_ids.includes(person.id));
   return `${shot ? `<form class="card stack" data-form="timeline-cast" data-id="${escapeHtml(person.id)}" data-shot-id="${escapeHtml(shot.id)}">
@@ -110,11 +120,12 @@ function contextualAdd(target: TimelineTarget | undefined, shot: Shot | undefine
   }
   if (!target) return '';
   const kinds: Partial<Record<TimelineKind, TimelineKind>> = {
+    locations: 'location', location: 'location', characters: 'cast',
     scenes: 'scene', shots: 'shot', references: 'reference', reference: 'reference',
     reviews: 'review', review: 'review', sounds: 'audio', audio: 'audio',
   };
   const kind = kinds[target.kind];
-  if (!kind || (!shot && kind !== 'scene' && kind !== 'shot')) return '';
+  if (!kind || (!shot && ['reference', 'review', 'audio'].includes(kind))) return '';
   const label = kind === 'review' ? '视频版本' : labels[kind];
   const scoped = shot && ['reference', 'review', 'audio'].includes(kind);
   return timelineButton('timeline-create', kind, scoped ? `给 ${shot.id} 添加${label}` : `添加${label}`, { shotId: shot?.id });
@@ -134,10 +145,12 @@ function content(project: Project, target: TimelineTarget, active: Shot | undefi
     }
     case 'custom': return customTrackEditor(project, project.custom_tracks.find((track) => track.id === id), entryId, active?.id);
     case 'batch': return generationForm(project, project.generation_batches.find((batch) => batch.id === id));
-    case 'scene': return editors.scene(project.draft.scenes.find((scene) => scene.id === id));
+    case 'scene': return project.draft.locations.length
+      ? editors.scene(project.draft.scenes.find((scene) => scene.id === id))
+      : '<p class="empty-text">建立场景后即可添加场次。</p>' + timelineButton('timeline-create', 'location', '添加场景');
     case 'shot': return editors.shot(project.draft.shots.find((item) => item.id === id));
     case 'cast': return actor(project, target, editors);
-    case 'location': return editors.entity('locations');
+    case 'location': return editors.entity('locations', project.draft.locations.find((location) => location.id === id));
     case 'reference': return shot ? imagePreview(project, shot, entryId) : '<p class="empty-text">先添加分镜。</p>';
     case 'review': {
       if (!shot) return '<p class="empty-text">先添加分镜。</p>';

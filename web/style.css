@@ -112,12 +112,14 @@ small { font-size: 12px; }
 .project-actions, .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 
 .overview { margin-inline: auto; width: min(100%, 1680px); padding: 24px clamp(12px, 2.3vw, 38px) 36px; }
+.overview-planning { margin-block: 16px; }
 .overview-heading { align-items: flex-end; margin-bottom: 17px; flex-wrap: wrap; }
 .overview-heading h1 { font-size: clamp(24px, 2.4vw, 34px); }
 .overview-summary { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 6px; color: var(--secondary); font-variant-numeric: tabular-nums; }
 .overview-controls, .overview-zoom { display: flex; align-items: center; gap: 6px; }
 .overview-controls { flex-wrap: wrap; gap: 9px; }
 .overview-controls select { width: auto; max-width: min(230px, 100%); }
+.overview-controls [data-overview-position] { min-width: 14ch; color: var(--accent); font: 12px/1.4 "IBM Plex Mono", ui-monospace, monospace; white-space: nowrap; }
 .overview-zoom input[type=range] { width: clamp(68px, 9vw, 116px); padding: 0; accent-color: var(--accent); }
 .overview-zoom output { min-width: 5ch; color: var(--secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
 .overview-zoom [data-action=overview-zoom-in], .overview-zoom [data-action=overview-zoom-out] { min-width: 28px; }
@@ -130,7 +132,24 @@ small { font-size: 12px; }
   scroll-padding-inline-start: var(--overview-label-width);
   scrollbar-width: thin;
 }
-.overview-board { width: calc(var(--overview-label-width) + (100% - var(--overview-label-width)) * var(--overview-scale, 1)); }
+.overview-board { position: relative; width: calc(var(--overview-label-width) + (100% - var(--overview-label-width)) * var(--overview-scale, 1)); }
+.overview-cursor {
+  position: absolute;
+  z-index: 1;
+  inset-block: 0;
+  left: calc(var(--overview-label-width) + (100% - var(--overview-label-width)) * var(--position-share, 0));
+  width: 1px;
+  background: var(--accent);
+  pointer-events: none;
+}
+.overview-cursor::before {
+  position: absolute;
+  content: '';
+  left: -4px;
+  top: 0;
+  border: 4px solid transparent;
+  border-top-color: var(--accent);
+}
 .overview-row { display: grid; grid-template-columns: var(--overview-label-width) minmax(0, 1fr); min-height: 32px; }
 .overview-row + .overview-row { border-top: 1px solid var(--line-soft); }
 .overview-label {
@@ -156,6 +175,7 @@ small { font-size: 12px; }
 }
 .overview-ruler { min-height: 31px; }
 .overview-ruler .overview-track { cursor: crosshair; }
+.overview-ruler .overview-track:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .overview-tick {
   position: absolute;
   left: var(--start);

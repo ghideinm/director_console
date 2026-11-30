@@ -69,6 +69,20 @@ async function verifyFileEntry(page) {
   assert.deepEqual(entry, { href: 'http://127.0.0.1:7356/', appVisible: false });
 }
 
+async function createProject(page, base, selector, name) {
+  await page.click(selector);
+  await page.evaluate(`(() => {
+    const form = document.querySelector('#create-project');
+    form.elements.title.value = ${JSON.stringify(name)};
+    form.elements.premise.value = '操作者核对资料。';
+    form.requestSubmit();
+  })()`);
+  const id = await page.until(`!document.querySelector('#work-status').textContent
+    && document.querySelector('#project-picker select')?.selectedOptions[0]?.textContent === ${JSON.stringify(name)}
+    && localStorage.getItem('director-console.project')`, '打开新项目');
+  return `${base}/api/projects/${id}`;
+}
+
 async function prepareProject(page, base) {
   for (const path of ['/', '/modules/references.js']) {
     const response = await fetch(new URL(path, base), {
@@ -81,15 +95,7 @@ async function prepareProject(page, base) {
   await page.until(`document.querySelector('.empty-state') && !document.querySelector('#work-status').textContent`, '空项目页');
   assert.equal(await page.evaluate(`Boolean(document.querySelector('#file-entry')?.getClientRects().length)`), false);
   assert.deepEqual(await json(`${base}/api/projects`), []);
-  await page.click('.empty-state [data-action="new-project"]');
-  await page.evaluate(`(() => {
-    const form = document.querySelector('#create-project');
-    form.elements.title.value = ${JSON.stringify(title)};
-    form.elements.premise.value = '操作者核对资料。';
-    form.requestSubmit();
-  })()`);
-  const id = await page.until(`localStorage.getItem('director-console.project')`, '保存新项目');
-  const url = `${base}/api/projects/${id}`;
+  const url = await createProject(page, base, '.empty-state [data-action="new-project"]', title);
   const created = await json(url);
   assert.equal(created.title, title);
   assert.deepEqual(created.draft.shots, []);
@@ -1009,6 +1015,86 @@ async function verifyUnsavedNavigation(page, project, media) {
   await closeTimeline(page);
 }
 
+async function verifyOverviewPosition(page, project) {
+  const initial = await json(project);
+  const [first, second, third] = initial.draft.shots;
+  const ruler = '[data-timeline-ruler][role="slider"]';
+  const output = '[data-overview-position]';
+  const shotEditor = '.timeline-panel form[data-form="shot"]';
+  const clip = (shot) => `.overview-clip[data-id="${shot.id}"]`;
+  const position = () => page.evaluate(`(() => {
+    const slider = document.querySelector(${JSON.stringify(ruler)});
+    const output = document.querySelector(${JSON.stringify(output)});
+    const form = document.querySelector(${JSON.stringify(shotEditor)});
+    return {
+      frame: Number(slider.getAttribute('aria-valuenow')),
+      time: output.textContent.trim(),
+      editorId: form?.dataset.id,
+      sameForm: form === window.e2eOverviewEditor,
+      title: form?.elements.title.value,
+    };
+  })()`);
+  const draftTitle = '定位时保留的镜头编辑';
+  await page.click(clip(first));
+  await page.evaluate(`(() => {
+    const form = document.querySelector(${JSON.stringify(shotEditor)});
+    window.e2eOverviewEditor = form;
+    form.elements.title.value = ${JSON.stringify(draftTitle)};
+    form.elements.title.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  const editor = { editorId: first.id, sameForm: true, title: draftTitle };
+  const halfway = first.duration_frames + Math.floor(second.duration_frames / 2);
+  const total = initial.draft.shots.reduce((frames, shot) => frames + shot.duration_frames, 0);
+  const clickRuler = async () => {
+    const point = await page.evaluate(`(() => {
+      const track = document.querySelector(${JSON.stringify(ruler)});
+      track.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      const { left, top, width, height } = track.getBoundingClientRect();
+      return { x: left + width * ${(halfway + 0.5) / total}, y: top + height / 2 };
+    })()`);
+    const click = { ...point, button: 'left', clickCount: 1 };
+    await page.send('Input.dispatchMouseEvent', { ...click, type: 'mousePressed' });
+    await page.send('Input.dispatchMouseEvent', { ...click, type: 'mouseReleased' });
+  };
+  assert.equal(await browserConfirmation(page, clickRuler, false), false, '点击标尺定位无需放弃编辑');
+  assert.deepEqual(await position(), { frame: halfway, time: `00:02.250 · ${second.id}`, ...editor });
+
+  await page.evaluate(`document.querySelector(${JSON.stringify(ruler)}).focus()`);
+  const arrow = { key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 };
+  assert.equal(await browserConfirmation(page, async () => {
+    await page.send('Input.dispatchKeyEvent', { ...arrow, type: 'keyDown' });
+    await page.send('Input.dispatchKeyEvent', { ...arrow, type: 'keyUp' });
+  }, false), false, '标尺键盘定位保留编辑');
+  assert.deepEqual(await position(), { frame: halfway + 1, time: `00:02.292 · ${second.id}`, ...editor });
+
+  const jump = () => page.evaluate(`(() => {
+    const select = document.querySelector('#overview-shot-jump');
+    select.value = ${JSON.stringify(third.id)};
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  assert.equal(await browserConfirmation(page, jump, false), false, '按镜号定位不关闭正在编辑的镜头');
+  const jumped = await position();
+  assert.deepEqual(jumped, { frame: first.duration_frames + second.duration_frames, time: `00:03.000 · ${third.id}`, ...editor });
+  assert.equal(await page.evaluate(`Number(document.querySelector(${JSON.stringify(ruler)}).getAttribute('aria-valuemax'))`), total - 1);
+  const cursorIsAligned = () => page.evaluate(`(() => {
+    const track = document.querySelector(${JSON.stringify(ruler)}).getBoundingClientRect();
+    const cursor = document.querySelector('[data-overview-cursor]').getBoundingClientRect();
+    const expected = track.left + track.width * ${jumped.frame / total};
+    return cursor.width > 0 && cursor.height >= track.height && Math.abs(cursor.left - expected) < 1;
+  })()`);
+  assert(await cursorIsAligned(), '定位线显示在所选帧');
+  await page.click('[data-action="overview-zoom-in"]');
+  assert(await cursorIsAligned(), '放大后定位线仍对应相同帧');
+  assert.deepEqual(await position(), jumped);
+
+  assert.equal(await browserConfirmation(page, clip(third), false), true, '直接打开另一镜头仍保护未保存的输入');
+  assert.deepEqual(await position(), jumped);
+  assert.equal(await browserConfirmation(page, clip(third)), true);
+  assert.equal((await position()).editorId, third.id);
+  assert.deepEqual(await json(project), initial, '定位及放弃编辑没有改写项目');
+  await closeTimeline(page);
+}
+
 async function verifyAdjacentMarkers(page, project) {
   const current = await json(project);
   const [before, after] = current.draft.shots;
@@ -1064,6 +1150,83 @@ async function verifyAdjacentMarkers(page, project) {
   }
 }
 
+async function verifyEmptyPlanning(page, base) {
+  await page.send('Emulation.clearDeviceMetricsOverride');
+  const project = await createProject(page, base, '.app-header [data-action="new-project"]', '第一镜之前的规划');
+  const created = await json(project);
+  assert.deepEqual(created.draft.shots, []);
+  const enterOverview = () => page.click('[data-action="tab"][data-tab="overview"]');
+  const openGroup = (kind) => page.click(`.overview-planning [data-action="timeline-open"][data-kind="${kind}"]`);
+  const create = (kind) => page.click(`.timeline-panel [data-action="timeline-create"][data-kind="${kind}"]`);
+  const openItem = (kind, id) => page.click(`.timeline-panel [data-action="timeline-open"][data-kind="${kind}"][data-id="${id}"]`);
+  const field = (kind, name) => page.evaluate(`document.querySelector('.timeline-panel form[data-form="${kind}"]').elements.namedItem('${name}').value`);
+  const locationName = '工作台旁';
+  const sceneTitle = '整理资料';
+  const characterName = '整理员';
+
+  await enterOverview();
+  await openGroup('locations');
+  await create('location');
+  const withLocation = await saveTimelineForm(page, project, 'new-entity', { name: locationName, description: '空工作台' });
+  const [location] = withLocation.draft.locations;
+  assert.equal(location.name, locationName);
+  await closeTimeline(page);
+
+  await openGroup('scenes');
+  await create('scene');
+  const withScene = await saveTimelineForm(page, project, 'new-scene', { title: sceneTitle, location_id: location.id, description: '检查桌面' });
+  const [scene] = withScene.draft.scenes;
+  assert.equal(scene.title, sceneTitle);
+  assert.equal(scene.location_id, location.id);
+  await closeTimeline(page);
+
+  await openGroup('characters');
+  await create('cast');
+  const withCast = await saveTimelineForm(page, project, 'new-entity', { name: characterName, description: '负责整理资料' });
+  const [character] = withCast.draft.characters;
+  assert.equal(character.name, characterName);
+  assert.deepEqual(withCast.draft.shots, []);
+  await closeTimeline(page);
+  await page.send('Page.reload');
+
+  await enterOverview();
+  await openGroup('locations');
+  await openItem('location', location.id);
+  assert.equal(await field('entity', 'name'), locationName);
+  const locationDescription = '桌面补上一盏灯';
+  const updatedLocation = await saveTimelineForm(page, project, 'entity', { description: locationDescription });
+  assert.deepEqual(updatedLocation.draft.locations, [{ ...location, description: locationDescription }]);
+  await closeTimeline(page);
+  await openGroup('characters');
+  await openItem('cast', character.id);
+  assert.equal(await field('entity', 'name'), characterName);
+  const characterDescription = '负责整理并记录资料';
+  const updatedCast = await saveTimelineForm(page, project, 'entity', { description: characterDescription });
+  assert.deepEqual(updatedCast.draft.characters, [{ ...character, description: characterDescription }]);
+  await closeTimeline(page);
+  await openGroup('scenes');
+  await openItem('scene', scene.id);
+  assert.equal(await field('scene', 'title'), sceneTitle);
+  assert.equal(await field('scene', 'location_id'), location.id);
+  const sceneDescription = '点亮桌面，摊开资料';
+  const updatedScene = await saveTimelineForm(page, project, 'scene', { description: sceneDescription });
+  assert.deepEqual(updatedScene.draft.scenes, [{ ...scene, description: sceneDescription }]);
+  assert.deepEqual(updatedScene.draft.shots, []);
+
+  await page.click(`.timeline-panel [data-action="add-shot"][data-scene="${scene.id}"]`);
+  await page.until(`document.querySelector('.timeline-panel form[data-form="shot"]') && !document.querySelector('#work-status').textContent`, '从已有场次建立第一镜');
+  assert.equal(await field('shot', 'scene_id'), scene.id);
+  await page.click(`.timeline-panel input[name="character_ids"][value="${character.id}"]`);
+  const saved = await saveTimelineForm(page, project, 'shot', { title: '点灯', action: '打开台灯' });
+  assert.equal(saved.draft.shots.length, 1);
+  assert.equal(saved.draft.shots[0].scene_id, scene.id);
+  assert.deepEqual(saved.draft.shots[0].character_ids, [character.id]);
+  await closeTimeline(page);
+  await page.send('Page.reload');
+  await page.until(`document.querySelector('.overview-clip[data-id="${saved.draft.shots[0].id}"]')?.textContent.includes('点灯')`, '重开项目后保留第一镜');
+  assert.deepEqual(await json(project), saved);
+}
+
 async function run() {
   const directory = await mkdtemp(join(tmpdir(), 'director-console-e2e-'));
   const env = { ...process.env, TMPDIR: directory };
@@ -1098,10 +1261,12 @@ async function run() {
     await verifyCustomTrack(page, project, media);
     await verifyEditConflict(page, project, media);
     await verifyUnsavedNavigation(page, project, media);
+    await verifyOverviewPosition(page, project);
     await verifyPinnedExport(page, browserDebugUrl, project, directory, media, env);
     await verifyAdjacentMarkers(page, project);
     const saved = await json(project);
     assert.equal(saved.assets.length, 8);
+    await verifyEmptyPlanning(page, base);
     assert.deepEqual(page.exceptions, [], '浏览器运行异常');
   } finally {
     try {
@@ -1126,7 +1291,7 @@ for (const [name, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
 try {
   await run();
   signal.throwIfAborted();
-  console.log('项目创建、总览及自定义轨、并发保存、离开编辑保护、生成批次与接力、有声预演、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
+  console.log('项目创建、空总览规划、时间轴定位及自定义轨、并发保存、离开编辑保护、生成批次与接力、有声预演、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
 } catch (error) {
   console.error(signal.aborted ? signal.reason.message : error);
   process.exitCode ||= 1;

@@ -60,7 +60,8 @@ function overviewTrack(label: string, content: string, kind: string, target?: Ti
   const header = target
     ? `<button type="button" class="overview-label overview-custom-label" ${timelineAttributes(target)} title="${safeTitle}">${name}</button>`
     : `<div class="overview-label" title="${safeTitle}">${name}</div>`;
-  return `<div class="overview-row overview-${kind}">${header}<div class="overview-track"${kind === 'ruler' ? ' data-timeline-ruler' : ''}>${content}</div></div>`;
+  const ruler = kind === 'ruler' ? ' data-timeline-ruler tabindex="0" role="slider" aria-label="总览时间定位" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"' : '';
+  return `<div class="overview-row overview-${kind}">${header}<div class="overview-track"${ruler}>${content}</div></div>`;
 }
 
 function overviewItem(start: number, end: number, total: number, target: TimelineTarget, label: string, content: string, className: string, current = false): string {
@@ -203,6 +204,17 @@ function overviewDetail(item: Project, shot: Shot): string {
       <div class="overview-detail-notes">${referencesPanel(item, shot, false)}${shotDetails(item, shot)}</div></div></section>`;
 }
 
+function overviewPlanning(item: Project): string {
+  const groups = [
+    { kind: 'locations', label: '场景', count: item.draft.locations.length },
+    { kind: 'scenes', label: '场次', count: item.draft.scenes.length },
+    { kind: 'characters', label: '人物', count: item.draft.characters.length },
+  ] as const;
+  return `<section class="overview-planning" aria-label="前期设定"><div class="actions">
+    ${groups.map(({ kind, label, count }) => `<button class="button" type="button" ${timelineAttributes({ kind })}>
+      <span>${label}</span> <span class="meta">${count}</span></button>`).join('')}</div></section>`;
+}
+
 export function overviewView(item: Project, shot: Shot | undefined, zoom: number): string {
   const selectedShotId = shot?.id;
   const timing = timedShots(item);
@@ -210,8 +222,9 @@ export function overviewView(item: Project, shot: Shot | undefined, zoom: number
   const add = '<button type="button" class="button" data-action="timeline-add">＋ 添加</button>';
   if (!total) return `<main class="overview" data-project="${escapeHtml(item.id)}">
     <div class="panel-heading"><h1>${escapeHtml(item.title)}</h1>${add}</div>
+    ${overviewPlanning(item)}
     ${item.custom_tracks.length ? `<div class="overview-viewport"><div class="overview-board">${overviewCustomTracks(item, timing, 1)}</div></div>` : ''}
-    ${noShots('建立分镜后，可在这里查看全片镜序和素材。')}</main>`;
+    ${noShots(item.draft.scenes.length ? '打开场次，为已有场次添加分镜。' : '先建立场景和场次，再添加分镜。')}</main>`;
   const scenes = sceneGroups(item, timing);
   const durationMs = total / item.fps * 1000;
   const scale = zoomFactors[zoom];
@@ -249,15 +262,16 @@ export function overviewView(item: Project, shot: Shot | undefined, zoom: number
   const jumpOptions = timing.map(({ shot }) => `<option value="${escapeHtml(shot.id)}" ${shot.id === selectedShotId ? 'selected' : ''}>${escapeHtml(`${shot.id} · ${shot.title}`)}</option>`).join('');
   return `<main class="overview" data-project="${escapeHtml(item.id)}"><div class="panel-heading overview-heading"><div><h1>${escapeHtml(item.title)}</h1>
     <p class="overview-summary"><span>${item.draft.scenes.length} 场</span><span>${timing.length} 镜</span><span>${timecode(durationMs)}</span><span>${item.fps} fps</span><span>待审 ${pending} 镜</span><span>已选 ${selected} 镜</span></p></div>
-    <div class="overview-controls"><select id="overview-shot-jump" aria-label="按镜号定位">${jumpOptions}</select><div class="overview-zoom" role="group" aria-label="时间轴缩放">
+    <div class="overview-controls"><select id="overview-shot-jump" aria-label="按镜号定位">${jumpOptions}</select><output data-overview-position aria-label="当前时间定位"></output><div class="overview-zoom" role="group" aria-label="时间轴缩放">
       <button type="button" class="button button-small" data-action="overview-zoom-out" aria-label="缩小时间轴" ${zoom === 0 ? 'disabled' : ''}>−</button>
       <input type="range" id="overview-zoom-range" min="0" max="${lastZoomStep}" value="${zoom}" aria-label="缩放倍率" aria-valuetext="${zoomLabel(zoom)}">
       <button type="button" class="button button-small" data-action="overview-zoom-in" aria-label="放大时间轴" ${zoom === lastZoomStep ? 'disabled' : ''}>+</button>
       <output id="overview-zoom-value" for="overview-zoom-range">${zoomLabel(zoom)}</output>
       <button type="button" class="button button-small" data-action="overview-zoom-fit" aria-pressed="${zoom === 0}">全览</button></div>
-      ${add}</div></div>
+      <button class="button button-small" type="button" ${timelineAttributes({ kind: 'locations' })}>场景</button>${add}</div></div>
     <div class="overview-viewport" aria-label="全片时间轴" role="region" tabindex="0"><div class="overview-board" data-duration-ms="${durationMs}" style="--overview-scale:${scale};--overview-grid:${ruler.grid}">
       ${overviewTrack('时间', ruler.ticks, 'ruler')}${overviewTrack('场次', sceneBands, 'scenes', { kind: 'scenes' })}${overviewTrack('分镜', clips, 'clips', { kind: 'shots' })}${overviewGeneration(item, timing, total, selectedShotId)}${overviewCustomTracks(item, timing, total, selectedShotId)}${overviewTrack('参考图', references, 'references', { kind: 'references' })}
       ${overviewTrack('视频审查', review, 'reviews', { kind: 'reviews' })}${overviewAudio(item, timing, total, selectedShotId)}${cast}
+      <span class="overview-cursor" data-overview-cursor hidden aria-hidden="true"></span>
     </div></div>${overviewDetail(item, shot ?? timing[0]!.shot)}</main>`;
 }
