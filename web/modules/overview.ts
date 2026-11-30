@@ -1,6 +1,7 @@
 import { assetById, mediaUrl, referenceImage, sceneGroups, timedShots } from './project.js';
 import type { Project, Shot, TimedShot } from './project.js';
 import { videoPlayer } from './review.js';
+import { referencesPanel } from './references.js';
 import { escapeHtml, frameSeconds, noShots, shotDetails, stagePlaceholder, statusClass, statuses, takeCode, timecode } from './view.js';
 
 const zoomFactors = [1, 1.25, 1.6, 2, 2.5, 3.2, 4, 5, 7, 10, 14];
@@ -55,8 +56,9 @@ function overviewTrack(label: string, content: string, kind: string): string {
   return `<div class="overview-row overview-${kind}"><div class="overview-label" title="${escapeHtml(label)}">${escapeHtml(label)}</div><div class="overview-track">${content}</div></div>`;
 }
 
-function overviewShot(selectedShotId: string | undefined, { shot, start, end }: TimedShot, total: number, label: string, content: string, className: string): string {
-  return `<button type="button" class="overview-segment ${className}" style="${trackPosition(start, end, total)}" data-action="shot" data-id="${escapeHtml(shot.id)}" aria-current="${shot.id === selectedShotId}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}">${content}</button>`;
+function overviewShot(selectedShotId: string | undefined, { shot, start, end }: TimedShot, total: number, label: string, content: string, className: string, assetId?: string): string {
+  const action = assetId ? `data-action="preview-reference" data-asset="${escapeHtml(assetId)}"` : 'data-action="shot"';
+  return `<button type="button" class="overview-segment ${className}" style="${trackPosition(start, end, total)}" ${action} data-id="${escapeHtml(shot.id)}" aria-current="${shot.id === selectedShotId}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}">${content}</button>`;
 }
 
 function overviewAudio(item: Project, timing: TimedShot[], total: number, selectedShotId?: string): string {
@@ -97,8 +99,7 @@ function overviewDetail(item: Project, shot: Shot): string {
     <div class="overview-detail-body"><div class="stage">${take && asset ? videoPlayer(item, shot, take, asset, art)
       : art ? `<img src="${escapeHtml(mediaUrl(item, art.id))}" alt="${escapeHtml(shot.title)}参考图">`
       : stagePlaceholder('暂无参考图和视频', '打开镜头可添加素材')}</div>
-      <div class="overview-detail-notes">${shotDetails(item, shot)}<div class="info-block overview-reference-info"><div class="info-label">参考图</div>
-      ${art ? `<a href="${escapeHtml(mediaUrl(item, art.id))}" target="_blank" rel="noopener">${escapeHtml(art.name)}</a>` : '<span class="description">未关联</span>'}</div></div></div></section>`;
+      <div class="overview-detail-notes">${referencesPanel(item, shot, false)}${shotDetails(item, shot)}</div></div></section>`;
 }
 
 export function overviewView(item: Project, shot: Shot | undefined, zoom: number): string {
@@ -122,7 +123,7 @@ export function overviewView(item: Project, shot: Shot | undefined, zoom: number
     const art = referenceImage(item, shot);
     return overviewShot(selectedShotId, part, total, `${shot.id} · ${art?.name ?? '缺参考图'}`, art
       ? `<img src="${escapeHtml(mediaUrl(item, art.id))}" alt="" loading="lazy" decoding="async">`
-      : '<span>缺参考图</span>', 'overview-reference');
+      : '<span>缺参考图</span>', 'overview-reference', art?.id);
   }).join('');
   const review = timing.map((part) => {
     const { shot } = part;

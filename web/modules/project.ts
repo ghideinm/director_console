@@ -54,8 +54,12 @@ export function assetById(item: Project, id: string): Asset | undefined {
   return item.assets.find((item) => item.id === id);
 }
 
+export function referenceImages(item: Project, shot: Shot): Asset[] {
+  return shot.reference_asset_ids.map((id) => assetById(item, id)).filter((asset): asset is Asset => asset?.kind === 'image');
+}
+
 export function referenceImage(item: Project, shot: Shot): Asset | undefined {
-  return shot.reference_asset_ids.map((id) => assetById(item, id)).find((item) => item?.kind === 'image');
+  return referenceImages(item, shot)[0];
 }
 
 export function timedShots(item: Project): TimedShot[] {

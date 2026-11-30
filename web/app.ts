@@ -2,8 +2,9 @@ import { overviewView, zoomOverview } from './modules/overview.js';
 import { audioPanel, Preview, previewView } from './modules/preview.js';
 import { projectUrl, sceneGroups, timedShots } from './modules/project.js';
 import type { Asset, AssetKind, Change, Draft, Entity, Project, ProjectSummary, Scene, Shot, Tab, Take, TakeStatus } from './modules/project.js';
+import { openReferencePreview, referencesPanel } from './modules/references.js';
 import { currentVideo, restoreVideo, reviewComment, reviewPanel, reviewView, seekVideo, videoPosition } from './modules/review.js';
-import { escapeHtml, frameSeconds, referencesPanel, shotDetails, statusClass, statuses } from './modules/view.js';
+import { escapeHtml, frameSeconds, shotDetails, statusClass, statuses } from './modules/view.js';
 
 const app = document.querySelector<HTMLDivElement>('#app')!;
 const picker = document.querySelector<HTMLDivElement>('#project-picker')!;
@@ -262,8 +263,10 @@ function inspectorBody(): string {
   const shot = activeShot();
   if (!shot) return '<div class="inspector-heading"><h2>镜头信息</h2></div><div class="inspector-section"><p class="empty-text">从左侧选择镜头。</p></div>';
   const heading = `<div class="inspector-heading"><div class="heading-detail"><span class="shot-code">${escapeHtml(shot.id)}</span><h2>${escapeHtml(shot.title)}</h2></div></div>`;
-  if (tab === 'review') return `${heading}${reviewPanel(project!, shot, activeTake(shot))}${shotDetails(project!, shot)}${referencesPanel(project!, shot)}`;
-  return `${heading}${shotDetails(project!, shot)}${referencesPanel(project!, shot)}${tab === 'preview' ? audioPanel(project!, shot) : ''}`;
+  const references = referencesPanel(project!, shot);
+  const details = shotDetails(project!, shot);
+  if (tab === 'review') return `${heading}${reviewPanel(project!, shot, activeTake(shot))}${references}${details}`;
+  return `${heading}${references}${details}${tab === 'preview' ? audioPanel(project!, shot) : ''}`;
 }
 
 function render(): void {
@@ -497,6 +500,19 @@ document.addEventListener('click', (event) => {
     case 'move-shot': moveShot(Number(button.dataset.step)); break;
     case 'add-shot': if (button.dataset.scene) addShot(button.dataset.scene, button.dataset.after); break;
     case 'toggle-preview': togglePreview(); break;
+    case 'preview-reference': {
+      const assetId = button.dataset.asset;
+      const owner = shots().find((item) => item.id === id);
+      if (!project || !owner || !assetId) break;
+      if (owner.id !== selectedShotId) {
+        selection(owner.id);
+        app.querySelector<HTMLElement>(`.overview-reference[data-id="${CSS.escape(owner.id)}"]`)?.focus({ preventScroll: true });
+      }
+      if (preview.active) preview.pause();
+      currentVideo()?.pause();
+      openReferencePreview(project, owner, assetId);
+      break;
+    }
     case 'upload': chooseFile(button.dataset.kind as AssetKind); break;
     case 'remove-reference': if (id && shot) void saveChange({ type: 'remove_reference', shot_id: shot.id, asset_id: id }); break;
     case 'remove-audio': if (id) void saveChange({ type: 'remove_audio', cue_id: id }, '音频已移除'); break;

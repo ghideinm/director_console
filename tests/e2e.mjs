@@ -163,11 +163,45 @@ async function verifyOverviewZoom(page) {
   await page.click('.overview-clip[data-id="S01"]');
 }
 
+async function openGalleryReference(page, scope, index) {
+  const selector = `${scope} .reference-gallery .reference-thumb[data-action="preview-reference"]`;
+  const query = `document.querySelectorAll(${JSON.stringify(selector)})`;
+  await page.until(`${query}.length === 2 && Array.from(${query}).every((thumb) => thumb.querySelector('img'))`, '当前镜头显示两个参考图缩略图');
+  await page.evaluate(`${query}[${index}].click()`);
+}
+
+async function dialogReference(page, position) {
+  return page.until(`(() => {
+    const dialog = document.querySelector('#reference-preview[open]');
+    const img = dialog?.querySelector('#reference-preview-image');
+    return img?.complete && img.naturalWidth === 160
+      && dialog.querySelector('#reference-preview-position').textContent.trim() === ${JSON.stringify(position)}
+      && img.currentSrc;
+  })()`, `原图已在当前页面解码，位置 ${position}`);
+}
+
+async function closeReference(page) {
+  const key = { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 };
+  await page.send('Input.dispatchKeyEvent', { type: 'keyDown', ...key });
+  await page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key });
+  await page.until(`!document.querySelector('#reference-preview[open]')`, 'Escape 关闭参考图预览');
+}
+
 async function verifyPreview(page, media) {
   await page.click('[data-action="tab"][data-tab="preview"]');
   await page.until(`document.querySelector('#preview-shot')?.textContent === 'S01'`, '预演首镜');
   await page.upload('image', media.firstImage);
-  await page.until(`document.querySelector('#preview-image')?.naturalWidth === 160`, '解码首镜参考图');
+  const firstImage = await page.until(`document.querySelector('#preview-image')?.naturalWidth === 160 && document.querySelector('#preview-image').src`, '解码首镜参考图');
+  await page.upload('image', media.secondImage);
+  await openGalleryReference(page, '#inspector', 0);
+  assert.equal(await dialogReference(page, '1 / 2'), firstImage);
+  await page.click('[data-action="reference-preview-next"]');
+  const alternateReference = await dialogReference(page, '2 / 2');
+  assert.notEqual(alternateReference, firstImage);
+  await page.click('[data-action="reference-preview-prev"]');
+  assert.equal(await dialogReference(page, '1 / 2'), firstImage);
+  await closeReference(page);
+
   await page.upload('audio', media.audio);
   await page.until(`document.querySelector('.cue-name')?.textContent === 'preview.wav'`, '导入预演音轨');
   await page.click('.shot-item[data-id="S02"]');
@@ -175,7 +209,14 @@ async function verifyPreview(page, media) {
   const secondImage = await page.until(`document.querySelector('#preview-image')?.naturalWidth === 160 && document.querySelector('#preview-image').src`, '解码第二镜参考图');
   await page.click('[data-action="tab"][data-tab="overview"]');
   await page.until(`document.querySelectorAll('.overview-reference img').length === 2 && document.querySelector('.overview-audio-clip')?.textContent === 'preview.wav'`, '总览显示参考图和音轨');
+  await page.click('.overview-references .overview-reference[data-action="preview-reference"]:first-child');
+  assert.equal(await dialogReference(page, '1 / 2'), firstImage);
+  await closeReference(page);
   await page.click('.overview-clip[data-id="S01"]');
+  await openGalleryReference(page, '.overview-detail', 1);
+  assert.equal(await dialogReference(page, '2 / 2'), alternateReference);
+  await closeReference(page);
+
   await page.click('[data-action="tab"][data-tab="preview"]');
   await page.evaluate(`(() => {
     window.e2eAudio = [];
@@ -192,9 +233,13 @@ async function verifyPreview(page, media) {
   await page.until(`document.querySelector('#preview-shot')?.textContent === 'S02' && document.querySelector('#preview-image')?.src === ${JSON.stringify(secondImage)}`, '预演切到第二镜');
   await page.click('[data-action="tab"][data-tab="review"]');
   await page.click('.shot-item[data-id="S01"]');
+  return alternateReference;
 }
 
-async function verifyReview(page, media) {
+async function verifyReview(page, media, alternateReference) {
+  await openGalleryReference(page, '#inspector', 1);
+  assert.equal(await dialogReference(page, '2 / 2'), alternateReference);
+  await closeReference(page);
   await page.upload('video', media.firstVideo);
   await page.until(`document.querySelector('#review-video')?.readyState >= 2`, '播放 v01');
   await page.evaluate(`document.querySelector('#review-video').play()`);
@@ -277,11 +322,11 @@ async function run() {
     await page.connect();
     const project = await prepareProject(page, base);
     await verifyOverviewZoom(page);
-    await verifyPreview(page, media);
-    await verifyReview(page, media);
+    const alternateReference = await verifyPreview(page, media);
+    await verifyReview(page, media, alternateReference);
     await verifyExport(page, directory, media, env);
     const saved = await json(project);
-    assert.equal(saved.assets.length, 5);
+    assert.equal(saved.assets.length, 6);
     assert.deepEqual(page.exceptions, [], '浏览器运行异常');
   } finally {
     try {
