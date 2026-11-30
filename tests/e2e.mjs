@@ -70,6 +70,13 @@ async function verifyFileEntry(page) {
 }
 
 async function prepareProject(page, base) {
+  for (const path of ['/', '/modules/references.js']) {
+    const response = await fetch(new URL(path, base), {
+      method: 'HEAD', signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    });
+    assert.equal(response.status, 200, path);
+    assert.equal(response.headers.get('cache-control'), 'no-store', path);
+  }
   await page.send('Page.navigate', { url: base });
   await page.until(`document.querySelector('.empty-state') && !document.querySelector('#work-status').textContent`, '空项目页');
   assert.equal(await page.evaluate(`Boolean(document.querySelector('#file-entry')?.getClientRects().length)`), false);

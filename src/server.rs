@@ -73,6 +73,7 @@ pub async fn serve(store: Store, port: u16) -> anyhow::Result<()> {
         .route_service("/style.css", ServeFile::new(web.join("style.css")))
         .route_service("/app.js", ServeFile::new(web.join("dist/app.js")))
         .nest_service("/modules", ServeDir::new(modules))
+        .layer(middleware::from_fn(no_frontend_cache))
         .route("/api/projects", get(list).post(create))
         .route("/api/projects/{id}", get(load))
         .route("/api/projects/{id}/draft", post(generate))
@@ -88,6 +89,15 @@ pub async fn serve(store: Store, port: u16) -> anyhow::Result<()> {
     println!("导演控制台已启动 http://127.0.0.1:{port}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+async fn no_frontend_cache(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 #[derive(Clone)]
