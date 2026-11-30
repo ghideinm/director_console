@@ -318,6 +318,101 @@ async function verifyExport(page, directory, media, env) {
   assert.deepEqual(await extract(manifest.shots[0].file), await readFile(media.secondVideo));
 }
 
+const batchForm = 'form[data-form="generation-batch"]';
+const batchHandoff = '.generation-handoff[data-before="S01"][data-after="S02"]';
+
+async function selectBatchField(page, selector, value) {
+  await page.evaluate(`(() => {
+    const field = document.querySelector(${JSON.stringify(`${batchForm} ${selector}`)});
+    field.value = ${JSON.stringify(value)};
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+}
+
+async function saveGenerationBatch(page, project) {
+  const { revision } = await json(project);
+  await page.evaluate(`document.querySelector(${JSON.stringify(batchForm)}).requestSubmit()`);
+  const saved = await retry(async () => {
+    const current = await json(project);
+    return current.revision > revision && current;
+  }, '保存生成批次', signal);
+  await page.until(`!document.querySelector('#work-status').textContent`, '生成批次保存结束');
+  assert.equal(saved.generation_batches.length, 1);
+  return saved.generation_batches[0];
+}
+
+async function verifyGenerationBatch(page, project) {
+  const { draft: { shots } } = await json(project);
+  const tail = shots[0].reference_asset_ids[0];
+  const head = shots[1].reference_asset_ids[0];
+  const batchTitle = '双镜生成批次';
+  const continuity = '先固定两镜共同的构图。';
+  const handoffNote = '沿用前镜末尾构图。';
+  await page.click('[data-action="tab"][data-tab="generation"]');
+  await page.click('[data-action="generation-new"]');
+  for (const shotId of ['S01', 'S02']) {
+    await selectBatchField(page, 'select[name="add_shot"]', shotId);
+    await page.click('[data-generation-action="add-shot"]');
+  }
+  await selectBatchField(page, 'select[name="mode"]', 'shared_clip');
+  const segments = [
+    { shot_id: 'S01', from_frame: 0, to_frame: 36, label: '前段画面' },
+    { shot_id: 'S02', from_frame: 36, to_frame: 72, label: '后段画面' },
+  ];
+  await page.evaluate(`(() => {
+    const form = document.querySelector(${JSON.stringify(batchForm)});
+    form.elements.title.value = ${JSON.stringify(batchTitle)};
+    form.elements.note.value = ${JSON.stringify(continuity)};
+    for (const { shot_id, from_frame, to_frame, label } of ${JSON.stringify(segments)}) {
+      const row = form.querySelector('.generation-segment[data-shot-id="' + shot_id + '"]');
+      row.querySelector('[name="from_frame"]').valueAsNumber = from_frame;
+      row.querySelector('[name="to_frame"]').valueAsNumber = to_frame;
+      row.querySelector('[name="label"]').value = label;
+    }
+  })()`);
+  const continuous = await saveGenerationBatch(page, project);
+  assert.equal(continuous.title, batchTitle);
+  assert.equal(continuous.note, continuity);
+  assert.equal(continuous.mode, 'shared_clip');
+  assert.deepEqual(continuous.segments, segments);
+  assert.deepEqual(continuous.handoffs, []);
+
+  await page.click('[data-action="generation-select"][data-id]');
+  await selectBatchField(page, 'select[name="mode"]', 'frame_chain');
+  await page.click(`${batchHandoff} input[name="enabled"]`);
+  await selectBatchField(page, `${batchHandoff} select[name="tail_asset_id"]`, tail);
+  await selectBatchField(page, `${batchHandoff} select[name="head_asset_id"]`, head);
+  await page.evaluate(`(() => {
+    const row = document.querySelector('.generation-segment[data-shot-id="S02"]');
+    row.querySelector('[name="from_frame"]').valueAsNumber = 0;
+    row.querySelector('[name="to_frame"]').valueAsNumber = 36;
+    document.querySelector(${JSON.stringify(`${batchHandoff} textarea[name="handoff_note"]`)}).value = ${JSON.stringify(handoffNote)};
+  })()`);
+  const chained = await saveGenerationBatch(page, project);
+  assert.equal(chained.id, continuous.id);
+  assert.equal(chained.mode, 'frame_chain');
+  assert.deepEqual(chained.segments, [segments[0], { ...segments[1], from_frame: 0, to_frame: 36 }]);
+  assert.deepEqual(chained.handoffs, [{ before: 'S01', after: 'S02', note: handoffNote, tail_asset_id: tail, head_asset_id: head }]);
+
+  await page.send('Page.reload');
+  await page.until(`document.querySelectorAll('.overview-generation .overview-batch-marker').length === 2
+    && document.querySelector('.overview-handoff[data-before="S01"][data-after="S02"]')`, '重开后总览显示批次的两段和接力');
+  await page.click('.overview-generation .overview-batch-marker[data-shot-id="S01"]');
+  await page.until(`document.querySelector(${JSON.stringify(batchForm)})`, '从总览进入对应批次编辑');
+  const restored = await page.evaluate(`(() => {
+    const link = document.querySelector(${JSON.stringify(batchHandoff)});
+    return [link.querySelector('[name="enabled"]').checked, link.querySelector('[name="tail_asset_id"]').value,
+      link.querySelector('[name="head_asset_id"]').value, link.querySelector('[name="handoff_note"]').value];
+  })()`);
+  assert.deepEqual(restored, [true, tail, head, handoffNote]);
+  await page.click(`${batchHandoff} input[name="enabled"]`);
+  const unlinked = await saveGenerationBatch(page, project);
+  assert.equal(unlinked.mode, 'frame_chain');
+  assert.deepEqual(unlinked.handoffs, []);
+  await page.click('[data-action="tab"][data-tab="overview"]');
+  assert.equal(await page.evaluate(`document.querySelectorAll('.overview-handoff').length`), 0);
+}
+
 async function run() {
   const directory = await mkdtemp(join(tmpdir(), 'director-console-e2e-'));
   const env = { ...process.env, TMPDIR: directory };
@@ -347,6 +442,7 @@ async function run() {
     const alternateReference = await verifyPreview(page, media);
     await verifyReview(page, media, alternateReference);
     await verifyExport(page, directory, media, env);
+    await verifyGenerationBatch(page, project);
     const saved = await json(project);
     assert.equal(saved.assets.length, 6);
     assert.deepEqual(page.exceptions, [], '浏览器运行异常');
@@ -373,7 +469,7 @@ for (const [name, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
 try {
   await run();
   signal.throwIfAborted();
-  console.log('项目创建、总览、有声预演、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
+  console.log('项目创建、总览、生成批次与接力、有声预演、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
 } catch (error) {
   console.error(signal.aborted ? signal.reason.message : error);
   process.exitCode ||= 1;

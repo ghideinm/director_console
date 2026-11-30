@@ -3,6 +3,7 @@ mod media;
 mod project;
 mod server;
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,8 @@ use serde::Serialize;
 
 use media::{ImportOptions, Intake, MAX_UPLOAD_BYTES};
 use project::{
-    Asset, AssetKind, AudioCue, Change, Project, Scene, Shot, Store, StoreError, Subject,
+    Asset, AssetKind, AudioCue, Change, FrameHandoff, GenerationBatch, Project, Scene, Shot, Store,
+    StoreError, Subject,
 };
 
 #[derive(Parser)]
@@ -200,6 +202,7 @@ struct ShotPacket<'a> {
     characters: Vec<&'a Subject>,
     audio: Vec<&'a AudioCue>,
     media: Vec<ShotAsset<'a>>,
+    generation_batches: Vec<&'a GenerationBatch>,
 }
 
 #[derive(Serialize)]
@@ -243,6 +246,16 @@ fn shot_packet<'a>(
         .iter()
         .filter(|cue| cue.shot_id == shot_id)
         .collect();
+    let generation_batches: Vec<_> = project
+        .generation_batches
+        .iter()
+        .filter(|batch| batch.segments.iter().any(|item| item.shot_id == shot_id))
+        .collect();
+    let anchor_ids: HashSet<_> = generation_batches
+        .iter()
+        .flat_map(|batch| &batch.handoffs)
+        .flat_map(FrameHandoff::anchor_ids)
+        .collect();
     let media = project
         .assets
         .iter()
@@ -250,6 +263,7 @@ fn shot_packet<'a>(
             shot.reference_asset_ids.contains(&asset.id)
                 || shot.takes.iter().any(|take| take.asset_id == asset.id)
                 || audio.iter().any(|cue| cue.asset_id == asset.id)
+                || anchor_ids.contains(asset.id.as_str())
         })
         .map(|asset| ShotAsset {
             asset,
@@ -268,5 +282,6 @@ fn shot_packet<'a>(
         characters,
         audio,
         media,
+        generation_batches,
     })
 }

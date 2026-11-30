@@ -52,13 +52,38 @@ function trackPosition(start: number, end: number, total: number): string {
   return `--start:${start / total * 100}%;--length:${(end - start) / total * 100}%`;
 }
 
-function overviewTrack(label: string, content: string, kind: string): string {
-  return `<div class="overview-row overview-${kind}"><div class="overview-label" title="${escapeHtml(label)}">${escapeHtml(label)}</div><div class="overview-track">${content}</div></div>`;
+function overviewTrack(label: string, content: string, kind: string, title = label): string {
+  return `<div class="overview-row overview-${kind}"><div class="overview-label" title="${escapeHtml(title)}">${escapeHtml(label)}</div><div class="overview-track">${content}</div></div>`;
 }
 
 function overviewShot(selectedShotId: string | undefined, { shot, start, end }: TimedShot, total: number, label: string, content: string, className: string, assetId?: string): string {
   const action = assetId ? `data-action="preview-reference" data-asset="${escapeHtml(assetId)}"` : 'data-action="shot"';
   return `<button type="button" class="overview-segment ${className}" style="${trackPosition(start, end, total)}" ${action} data-id="${escapeHtml(shot.id)}" aria-current="${shot.id === selectedShotId}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}">${content}</button>`;
+}
+
+function overviewGeneration(item: Project, timing: TimedShot[], total: number, selectedShotId?: string): string {
+  const byShot = new Map(timing.map((part, index) => [part.shot.id, { ...part, index }]));
+  const rows = item.generation_batches.map((batch) => {
+    const mode = batch.mode === 'shared_clip' ? '共用一条原片' : '分段生成';
+    const title = `${batch.id} · ${batch.title} · ${mode}${batch.trial ? ' · 可试' : ''}`;
+    const handoffs = batch.handoffs.map(({ before, after }) => {
+      const source = byShot.get(before)!;
+      const target = byShot.get(after)!;
+      const from = (source.start + source.end) / 2;
+      const to = (target.start + target.end) / 2;
+      const gap = Math.abs(target.index - source.index) > 1;
+      return `<span class="overview-handoff${gap ? ' across-cut' : ''}${to < from ? ' reverse' : ''}" style="${trackPosition(Math.min(from, to), Math.max(from, to), total)}" data-before="${escapeHtml(before)}" data-after="${escapeHtml(after)}" aria-hidden="true"></span>`;
+    }).join('');
+    const members = batch.segments.map((segment) => {
+      const { start, end } = byShot.get(segment.shot_id)!;
+      const label = `${title} · ${segment.shot_id} · 源帧 [${segment.from_frame}, ${segment.to_frame})`;
+      return `<button type="button" class="overview-segment overview-batch-marker${batch.trial ? ' trial' : ''}" style="${trackPosition(start, end, total)}"
+        data-action="generation-select" data-id="${escapeHtml(batch.id)}" data-shot-id="${escapeHtml(segment.shot_id)}" aria-current="${selectedShotId === segment.shot_id}"
+        aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}">${escapeHtml(segment.shot_id)}</button>`;
+    }).join('');
+    return overviewTrack(`${batch.id}${batch.trial ? ' 可试' : ''}`, handoffs + members, 'generation', title);
+  }).join('');
+  return rows ? `<div role="group" aria-label="生成批次" class="overview-generation-tracks">${rows}</div>` : '';
 }
 
 function overviewAudio(item: Project, timing: TimedShot[], total: number, selectedShotId?: string): string {
@@ -149,7 +174,7 @@ export function overviewView(item: Project, shot: Shot | undefined, zoom: number
       <output id="overview-zoom-value" for="overview-zoom-range">${zoomLabel(zoom)}</output>
       <button type="button" class="button button-small" data-action="overview-zoom-fit" aria-pressed="${zoom === 0}">全览</button></div></div></div>
     <div class="overview-viewport" aria-label="全片时间轴" role="region" tabindex="0"><div class="overview-board" data-duration-ms="${durationMs}" style="--overview-scale:${scale};--overview-grid:${ruler.grid}">
-      ${overviewTrack('时间', ruler.ticks, 'ruler')}${overviewTrack('场次', sceneBands, 'scenes')}${overviewTrack('分镜', clips, 'clips')}${overviewTrack('参考图', references, 'references')}
+      ${overviewTrack('时间', ruler.ticks, 'ruler')}${overviewTrack('场次', sceneBands, 'scenes')}${overviewTrack('分镜', clips, 'clips')}${overviewGeneration(item, timing, total, selectedShotId)}${overviewTrack('参考图', references, 'references')}
       ${overviewTrack('视频审查', review, 'reviews')}${overviewAudio(item, timing, total, selectedShotId)}${cast}
     </div></div>${overviewDetail(item, shot ?? timing[0]!.shot)}</main>`;
 }

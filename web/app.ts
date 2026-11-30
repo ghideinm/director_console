@@ -1,3 +1,4 @@
+import { bindGenerationEditor, generationView, readGenerationBatch } from './modules/generation.js';
 import { overviewView, zoomOverview } from './modules/overview.js';
 import { audioPanel, Preview, previewView } from './modules/preview.js';
 import { projectUrl, sceneGroups, timedShots } from './modules/project.js';
@@ -12,7 +13,7 @@ const workStatus = document.querySelector<HTMLSpanElement>('#work-status')!;
 const notifications = document.querySelector<HTMLDivElement>('#notifications')!;
 const projectDialog = document.querySelector<HTMLDialogElement>('#project-dialog')!;
 const createProjectForm = document.querySelector<HTMLFormElement>('#create-project')!;
-const tabs: Record<Tab, string> = { overview: '总览', draft: '剧情与分镜', preview: '有声预演', review: '视频审查' };
+const tabs: Record<Tab, string> = { overview: '总览', draft: '剧情与分镜', generation: '生成批次', preview: '有声预演', review: '视频审查' };
 const uploadAccept: Record<AssetKind, string> = { image: 'image/*', audio: 'audio/*', video: 'video/mp4,.mp4' };
 
 let projects: ProjectSummary[] = [];
@@ -20,6 +21,7 @@ let project: Project | null = null;
 let tab: Tab = 'draft';
 let selectedShotId: string | null = null;
 let selectedTakeId: string | null = null;
+let selectedBatchId: string | null = null;
 let overviewZoom = 0;
 let overviewScroll = 0;
 let busy = false;
@@ -100,10 +102,12 @@ function setProject(item: Project): void {
       ?? item.draft.shots.find((shot) => shot.takes.length > 0);
     selectedShotId = reviewShot?.id ?? null;
     selectedTakeId = null;
+    selectedBatchId = null;
     overviewZoom = 0;
     overviewScroll = 0;
     tab = item.draft.shots.length ? 'overview' : 'draft';
   }
+  item.generation_batches ??= [];
   project = item;
   selectedShotId = (activeShot() ?? shots()[0])?.id ?? null;
   selectedTakeId = activeTake()?.id ?? null;
@@ -116,14 +120,15 @@ function setProject(item: Project): void {
   render();
 }
 
-function saveChange(change: Change, message = '已保存', focusShotId?: string): Promise<void> {
+function saveChange(change: Change, message = '已保存', focus?: { shotId?: string; batchId?: string | null }): Promise<void> {
   const item = project!;
   return work('正在保存', async () => {
     const updated = await request<Project>(`${projectUrl(item.id)}/changes`, 'POST', {
       expected_revision: item.revision,
       change,
     });
-    if (focusShotId) selectedShotId = focusShotId;
+    if (focus?.shotId) selectedShotId = focus.shotId;
+    if (focus?.batchId !== undefined) selectedBatchId = focus.batchId;
     setProject(updated);
     notify(message);
   });
@@ -290,6 +295,9 @@ function render(): void {
     app.innerHTML = `${projectBar()}${overviewView(project, activeShot(), overviewZoom)}`;
     const viewport = app.querySelector('.overview-viewport');
     if (viewport) viewport.scrollLeft = overviewScroll;
+  } else if (tab === 'generation') {
+    app.innerHTML = `${projectBar()}${generationView(project, selectedBatchId)}`;
+    bindGenerationEditor(app, project);
   } else {
     const shot = activeShot();
     const panel = tab === 'draft' ? draftView()
@@ -396,7 +404,7 @@ function addShot(sceneId: string, after?: string): void {
     character_ids: [], reference_requirements: [], reference_asset_ids: [], takes: [], selected_take_id: null,
   };
   draft.shots.splice(index < 0 ? draft.shots.length : index + 1, 0, shot);
-  void saveChange({ type: 'edit_draft', draft }, '已添加镜头', id);
+  void saveChange({ type: 'edit_draft', draft }, '已添加镜头', { shotId: id });
 }
 
 function formValue(form: FormData, name: string): string { return String(form.get(name) ?? '').trim(); }
@@ -407,6 +415,16 @@ function submitEditor(form: HTMLFormElement): void {
   const id = form.dataset.id;
   const get = (key: string) => formValue(fields, key);
   const kind = form.dataset.form;
+  if (kind === 'generation-batch') {
+    const batch = readGenerationBatch(form, project);
+    if (!batch) return;
+    const batches = project.generation_batches.slice();
+    const index = batches.findIndex((entry) => entry.id === batch.id);
+    if (index < 0) batches.push(batch);
+    else batches[index] = batch;
+    void saveChange({ type: 'set_generation_batches', batches }, '生成批次已保存', { batchId: batch.id });
+    return;
+  }
   if (kind === 'project') {
     void saveChange({ type: 'update_project', title: get('title'), premise: get('premise') });
     return;
@@ -488,6 +506,20 @@ document.addEventListener('click', (event) => {
     case 'overview-zoom-in': overviewZoom = zoomOverview(app, overviewZoom, overviewZoom + 1); break;
     case 'overview-zoom-out': overviewZoom = zoomOverview(app, overviewZoom, overviewZoom - 1); break;
     case 'overview-zoom-fit': overviewZoom = zoomOverview(app, overviewZoom, 0); break;
+    case 'generation-new': selectedBatchId = ''; render(); break;
+    case 'generation-select':
+      if (id) {
+        selectedBatchId = id;
+        if (tab === 'generation') render();
+        else switchTab('generation');
+      }
+      break;
+    case 'generation-delete':
+      if (id && project) {
+        const batches = project.generation_batches.filter((batch) => batch.id !== id);
+        void saveChange({ type: 'set_generation_batches', batches }, '生成批次已移除', { batchId: null });
+      }
+      break;
     case 'overview-edit':
     case 'overview-review':
       if (id) {
@@ -572,7 +604,7 @@ picker.addEventListener('change', (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
-  if (busy || !project || projectDialog.open || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+  if (busy || !project || tab === 'generation' || projectDialog.open || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
   if (event.target instanceof Element && event.target.closest('button,input,select,textarea,a,video,summary')) return;
   if (tab === 'preview' && event.code === 'Space' && shots().length) {
     event.preventDefault();

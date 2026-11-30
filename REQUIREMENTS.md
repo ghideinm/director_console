@@ -12,5 +12,6 @@
 | R8 按总览、预演和审查拆分前端 | [入口](web/app.ts)负责项目状态与页面切换，从 R2、R3、R6 的前端模块调用对应功能。[本地服务](src/server.rs)提供编译后的模块。 | TypeScript 构建成功，端到端测试覆盖三个页面之间的切换和现有工作流程。 |
 | R9 在当前页查看同镜的参考图 | [参考图模块](web/modules/references.ts)为总览与镜头侧栏显示缩略图和全尺寸预览，支持切换同镜素材。 | [浏览器验收](tests/e2e.mjs)从总览轨、总览详情、预演及审查侧栏打开参考图，核对原图解码、上一张／下一张及 Esc 关闭。 |
 | R10 正常进入本地控制台 | [入口页面](web/index.html)在 `file://` 显示服务链接。[本地服务](src/server.rs)为网页和脚本设置 `no-store`，避免混用不同版本。 | [浏览器验收](tests/e2e.mjs)打开本地入口文件，核对提示和默认服务地址。通过隔离 HTTP 实例确认前端缓存策略及项目流程。 |
+| R11 把多镜放进同一生成批次并按段设置首尾帧接力 | [生成批次编辑器](web/modules/generation.ts)、[总览批次轨](web/modules/overview.ts)、[项目数据和校验](src/project.rs)、[单镜 CLI](src/main.rs)。 | [浏览器验收](tests/e2e.mjs)切换共用原片与分段生成，开启和解除接力，指定参考图，重开后核对批次与接力轨。[Rust 测试](src/project/tests.rs)覆盖跨剪辑顺序接力、素材类型及帧区间校验。 |
 
 [Cargo 依赖](Cargo.toml)随以上职责引入。Axum、Tokio 与 Tower 服务支持本地路由和媒体跳播，rusqlite 支持跨入口持久化和事务，Serde 支持草稿与项目 JSON，Clap 支持 R4，ZIP 支持 R3。临时文件用于草稿隔离、流式导入和打包，UUID 用于镜头外关联对象和素材身份，libc 用于终止超时的草稿生成进程组。

@@ -1,4 +1,4 @@
-export type Tab = 'overview' | 'draft' | 'preview' | 'review';
+export type Tab = 'overview' | 'draft' | 'generation' | 'preview' | 'review';
 export type AssetKind = 'image' | 'audio' | 'video';
 export type TakeStatus = 'pending' | 'approved' | 'changes_requested';
 
@@ -29,11 +29,35 @@ export interface Shot {
 export interface Draft { outline: string; characters: Entity[]; locations: Entity[]; scenes: Scene[]; shots: Shot[] }
 export interface Asset { id: string; kind: AssetKind; name: string; filename: string; duration_ms: number | null }
 interface AudioCue { id: string; asset_id: string; shot_id: string; offset_frames: number }
-export interface Project extends ProjectSummary { premise: string; fps: number; draft: Draft; assets: Asset[]; audio: AudioCue[] }
+export type GenerationMode = 'shared_clip' | 'frame_chain';
+export interface GenerationSegment {
+  shot_id: string;
+  from_frame: number;
+  to_frame: number;
+  label: string;
+}
+export interface GenerationHandoff {
+  before: string;
+  after: string;
+  note: string;
+  tail_asset_id: string | null;
+  head_asset_id: string | null;
+}
+export interface GenerationBatch {
+  id: string;
+  title: string;
+  note: string;
+  mode: GenerationMode;
+  trial: boolean;
+  segments: GenerationSegment[];
+  handoffs: GenerationHandoff[];
+}
+export interface Project extends ProjectSummary { premise: string; fps: number; draft: Draft; assets: Asset[]; audio: AudioCue[]; generation_batches: GenerationBatch[] }
 export interface TimedShot { shot: Shot; start: number; end: number }
 interface SceneGroup { scene: Scene; shots: Shot[]; start: number; end: number }
 export type Change =
   | { type: 'edit_draft'; draft: Draft }
+  | { type: 'set_generation_batches'; batches: GenerationBatch[] }
   | { type: 'update_project'; title: string; premise: string }
   | { type: 'remove_reference'; shot_id: string; asset_id: string }
   | { type: 'move_audio'; cue_id: string; offset_frames: number }

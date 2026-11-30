@@ -75,6 +75,8 @@ pub struct Project {
     pub draft: Draft,
     pub assets: Vec<Asset>,
     pub audio: Vec<AudioCue>,
+    #[serde(default)]
+    pub generation_batches: Vec<GenerationBatch>,
 }
 
 #[derive(Debug, Serialize)]
@@ -154,6 +156,57 @@ pub struct AudioCue {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub enum GenerationMode {
+    SharedClip,
+    FrameChain,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GenerationBatch {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub note: String,
+    pub mode: GenerationMode,
+    #[serde(default)]
+    pub trial: bool,
+    pub segments: Vec<GenerationSegment>,
+    #[serde(default)]
+    pub handoffs: Vec<FrameHandoff>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GenerationSegment {
+    pub shot_id: String,
+    pub from_frame: u32,
+    pub to_frame: u32,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FrameHandoff {
+    pub before: String,
+    pub after: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub tail_asset_id: Option<String>,
+    #[serde(default)]
+    pub head_asset_id: Option<String>,
+}
+
+impl FrameHandoff {
+    pub fn anchor_ids(&self) -> impl Iterator<Item = &str> {
+        self.tail_asset_id
+            .as_deref()
+            .into_iter()
+            .chain(self.head_asset_id.as_deref())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TakeStatus {
     Pending,
     Approved,
@@ -196,6 +249,9 @@ pub enum Change {
     },
     EditDraft {
         draft: Draft,
+    },
+    SetGenerationBatches {
+        batches: Vec<GenerationBatch>,
     },
     AddAsset {
         asset: Asset,
@@ -298,6 +354,7 @@ impl Store {
             draft: Draft::default(),
             assets: Vec::new(),
             audio: Vec::new(),
+            generation_batches: Vec::new(),
         };
         let pending = self.root.join(format!(".create-{}", project.id));
         fs::create_dir(&pending).context("创建项目目录")?;
@@ -458,6 +515,10 @@ impl Project {
                 self.update_draft(draft)?;
             }
             Change::EditDraft { draft } => self.update_draft(draft)?,
+            Change::SetGenerationBatches { batches } => {
+                self.validate_generation_batches(&batches)?;
+                self.generation_batches = batches;
+            }
             Change::AddAsset { asset, attach } => {
                 self.add_asset(asset, attach)?;
             }
@@ -521,6 +582,23 @@ impl Project {
         Ok(())
     }
 
+    fn validate_generation_batches(&self, batches: &[GenerationBatch]) -> Result<()> {
+        collect_ids(batches.iter().map(|batch| &batch.id), "生成批次")?;
+        let shot_ids: HashSet<_> = self
+            .draft
+            .shots
+            .iter()
+            .map(|shot| shot.id.as_str())
+            .collect();
+        for batch in batches {
+            batch.validate(&shot_ids)?;
+            for asset_id in batch.handoffs.iter().flat_map(FrameHandoff::anchor_ids) {
+                self.asset(asset_id, AssetKind::Image)?;
+            }
+        }
+        Ok(())
+    }
+
     fn update_draft(&mut self, mut draft: Draft) -> Result<()> {
         draft.validate()?;
         let new_lengths: HashMap<_, _> = draft
@@ -528,6 +606,18 @@ impl Project {
             .iter()
             .map(|shot| (shot.id.as_str(), shot.duration_frames))
             .collect();
+        for batch in &self.generation_batches {
+            if let Some(segment) = batch
+                .segments
+                .iter()
+                .find(|segment| !new_lengths.contains_key(segment.shot_id.as_str()))
+            {
+                return Err(invalid(format!(
+                    "镜头 {} 仍属于生成批次 {}，请先解除关联",
+                    segment.shot_id, batch.id
+                )));
+            }
+        }
         for cue in &self.audio {
             match new_lengths.get(cue.shot_id.as_str()) {
                 Some(length) if cue.offset_frames < *length => (),
@@ -694,6 +784,64 @@ impl Project {
             return Err(invalid(format!("素材 {} 的类型与用途不匹配", asset.name)));
         }
         Ok(asset)
+    }
+}
+
+impl GenerationBatch {
+    fn validate(&self, shot_ids: &HashSet<&str>) -> Result<()> {
+        let id = &self.id;
+        nonempty(&self.title, &format!("生成批次 {id} 的名称"))?;
+        if self.segments.is_empty() {
+            return Err(invalid(format!("生成批次 {id} 至少需要一个镜头")));
+        }
+        let mut indices = HashMap::new();
+        let mut previous_end = 0;
+        for (index, segment) in self.segments.iter().enumerate() {
+            let shot_id = segment.shot_id.as_str();
+            if !shot_ids.contains(shot_id) {
+                return Err(invalid(format!("生成批次 {id} 的镜头 {shot_id} 不存在")));
+            }
+            if indices.insert(shot_id, index).is_some() {
+                return Err(invalid(format!("生成批次 {id} 重复包含镜头 {shot_id}")));
+            }
+            if segment.from_frame >= segment.to_frame {
+                return Err(invalid(format!(
+                    "生成批次 {id} 的镜头 {shot_id} 结束帧必须晚于起始帧"
+                )));
+            }
+            if self.mode == GenerationMode::SharedClip && segment.from_frame < previous_end {
+                return Err(invalid(format!(
+                    "生成批次 {id} 的镜头 {shot_id} 源区间重叠或顺序有误"
+                )));
+            }
+            previous_end = segment.to_frame;
+        }
+
+        if self.mode == GenerationMode::SharedClip && !self.handoffs.is_empty() {
+            return Err(invalid(format!(
+                "生成批次 {id} 的共用视频区间不能设置首尾帧接力"
+            )));
+        }
+        let mut edges = HashSet::new();
+        for handoff in &self.handoffs {
+            let before = handoff.before.as_str();
+            let after = handoff.after.as_str();
+            let consecutive = indices
+                .get(before)
+                .zip(indices.get(after))
+                .is_some_and(|(before, after)| before + 1 == *after);
+            if !consecutive {
+                return Err(invalid(format!(
+                    "生成批次 {id} 的 {before} 到 {after} 必须按生成顺序相邻"
+                )));
+            }
+            if !edges.insert((before, after)) {
+                return Err(invalid(format!(
+                    "生成批次 {id} 重复设置 {before} 到 {after} 的接力"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 

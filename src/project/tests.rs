@@ -266,3 +266,173 @@ fn review_versions_and_comments_survive_draft_edit_and_reopen() {
     assert_eq!(shot.takes[1].version, 2);
     assert!(shot.takes[1].comments.is_empty());
 }
+
+#[test]
+fn old_projects_default_to_no_generation_batches() {
+    let directory = TestDirectory::default();
+    let store = directory.store();
+    let initial = project(&store);
+    let mut old_document = serde_json::to_value(&initial).unwrap();
+    old_document
+        .as_object_mut()
+        .unwrap()
+        .remove("generation_batches");
+    store
+        .connection(&initial.id)
+        .unwrap()
+        .execute(
+            "UPDATE project SET document = ?1 WHERE singleton = 1",
+            [old_document.to_string()],
+        )
+        .unwrap();
+
+    let loaded = store.load(&initial.id).unwrap();
+    assert!(loaded.generation_batches.is_empty());
+    assert_eq!(loaded.revision, initial.revision);
+}
+
+#[test]
+fn generation_order_and_shared_clip_windows_survive_draft_edits() {
+    let directory = TestDirectory::default();
+    let store = directory.store();
+    let mut current = project(&store);
+    let mut draft = current.draft.clone();
+    draft.shots.push(shot("S03"));
+    current = apply(&store, &current, Change::EditDraft { draft });
+    current = apply(
+        &store,
+        &current,
+        Change::AddAsset {
+            asset: Asset {
+                id: "anchor".into(),
+                kind: AssetKind::Image,
+                name: "接力参考图".into(),
+                filename: "anchor.png".into(),
+                content_type: "image/png".into(),
+                duration_ms: None,
+            },
+            attach: None,
+        },
+    );
+
+    let change = serde_json::from_value(serde_json::json!({
+        "type": "set_generation_batches",
+        "batches": [
+            {
+                "id": "chain",
+                "title": "首尾帧接力",
+                "mode": "frame_chain",
+                "segments": [
+                    {"shot_id": "S01", "from_frame": 0, "to_frame": 24},
+                    {"shot_id": "S03", "from_frame": 0, "to_frame": 48}
+                ],
+                "handoffs": [{"before": "S01", "after": "S03", "tail_asset_id": "anchor"}]
+            },
+            {
+                "id": "trial",
+                "title": "共用生成试验",
+                "mode": "shared_clip",
+                "trial": true,
+                "segments": [
+                    {"shot_id": "S01", "from_frame": 0, "to_frame": 24},
+                    {"shot_id": "S02", "from_frame": 24, "to_frame": 72}
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+    current = apply(&store, &current, change);
+    let mut draft = current.draft.clone();
+    draft.shots.swap(0, 1);
+    apply(&store, &current, Change::EditDraft { draft });
+
+    let reopened = directory.store().load(&current.id).unwrap();
+    let batches = &reopened.generation_batches;
+    assert_eq!(reopened.draft.shots[0].id, "S02");
+    assert_eq!(batches[0].segments[0].shot_id, "S01");
+    assert_eq!(batches[0].segments[1].shot_id, "S03");
+    assert!(!batches[0].trial);
+    assert_eq!(
+        batches[0].handoffs[0].anchor_ids().collect::<Vec<_>>(),
+        ["anchor"]
+    );
+    assert!(batches[1].trial && batches[1].handoffs.is_empty());
+    assert_eq!(batches[1].segments[1].from_frame, 24);
+
+    let mut draft = reopened.draft.clone();
+    draft.shots.retain(|shot| shot.id != "S03");
+    assert!(matches!(
+        store.apply(&reopened.id, reopened.revision, Change::EditDraft { draft }),
+        Err(StoreError::Invalid(message)) if message.contains("S03") && message.contains("chain")
+    ));
+}
+
+#[test]
+fn generation_batches_reject_invalid_ranges_edges_and_anchors_atomically() {
+    let directory = TestDirectory::default();
+    let store = directory.store();
+    let initial = project(&store);
+    let existing = apply(
+        &store,
+        &initial,
+        Change::AddAsset {
+            asset: Asset {
+                id: "audio".into(),
+                kind: AssetKind::Audio,
+                name: "声音".into(),
+                filename: "anchor.wav".into(),
+                content_type: "audio/wav".into(),
+                duration_ms: Some(1_000),
+            },
+            attach: None,
+        },
+    );
+    let common = serde_json::json!({
+        "id": "batch",
+        "title": "生成批次",
+        "mode": "shared_clip",
+        "segments": [
+            {"shot_id": "S01", "from_frame": 0, "to_frame": 24},
+            {"shot_id": "S02", "from_frame": 24, "to_frame": 48}
+        ]
+    });
+    let reject = |batch, reason: &str| {
+        let change = serde_json::from_value(serde_json::json!({
+            "type": "set_generation_batches",
+            "batches": [batch]
+        }))
+        .unwrap();
+        assert!(matches!(
+            store.apply(&existing.id, existing.revision, change),
+            Err(StoreError::Invalid(message)) if message.contains(reason)
+        ));
+    };
+
+    let mut overlapping = common.clone();
+    overlapping["segments"][1]["from_frame"] = 23.into();
+    reject(overlapping, "重叠");
+
+    let mut missing = common.clone();
+    missing["segments"][1]["shot_id"] = "unknown".into();
+    reject(missing, "unknown");
+
+    let mut duplicate = common.clone();
+    duplicate["segments"][1]["shot_id"] = "S01".into();
+    reject(duplicate, "重复");
+
+    let mut invalid_edge = common.clone();
+    invalid_edge["mode"] = "frame_chain".into();
+    invalid_edge["handoffs"] = serde_json::json!([{"before": "S02", "after": "S01"}]);
+    reject(invalid_edge, "按生成顺序相邻");
+
+    let mut wrong_anchor = common;
+    wrong_anchor["mode"] = "frame_chain".into();
+    wrong_anchor["handoffs"] = serde_json::json!([
+        {"before": "S01", "after": "S02", "head_asset_id": "audio"}
+    ]);
+    reject(wrong_anchor, "类型与用途不匹配");
+
+    let after = store.load(&existing.id).unwrap();
+    assert_eq!(after.revision, existing.revision);
+    assert!(after.generation_batches.is_empty());
+}
