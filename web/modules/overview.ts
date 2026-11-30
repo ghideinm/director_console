@@ -1,4 +1,4 @@
-import { assetById, latestTake, mediaUrl, referenceImage, reviewedTake, sceneGroups, timedShots } from './project.js';
+import { assetById, latestTake, mediaUrl, referenceImage, reviewedTake, sceneGroups, timedAudioCues, timedShots } from './project.js';
 import type { Project, Shot, TimedShot } from './project.js';
 import { timelineAttributes } from './timeline-panel.js';
 import type { TimelineTarget } from './timeline-panel.js';
@@ -163,15 +163,9 @@ export function bindOverviewMarkers(root: HTMLElement): (() => void) | undefined
 }
 
 function overviewAudio(item: Project, timing: TimedShot[], total: number, selectedShotId?: string): string {
-  const byShot = new Map(timing.map((part) => [part.shot.id, part]));
-  const cues = item.audio.flatMap((cue) => {
-    const part = byShot.get(cue.shot_id);
-    const asset = assetById(item, cue.asset_id);
-    if (!part || !asset?.duration_ms) return [];
-    const start = part.start + cue.offset_frames;
-    const end = Math.min(total, start + asset.duration_ms * item.fps / 1000);
-    return [{ shot: part.shot, start, end, name: asset.name, id: cue.id }];
-  }).sort((first, second) => first.start - second.start);
+  const cues = timedAudioCues(item, timing)
+    .flatMap(({ cue, shot, asset, start, end }) => asset && end !== undefined ? [{ shot, start, end, name: asset.name, id: cue.id }] : [])
+    .sort((first, second) => first.start - second.start);
   const lanes: { end: number; clips: string[] }[] = [];
   for (const cue of cues) {
     let lane = lanes.find((entry) => entry.end <= cue.start);

@@ -1344,6 +1344,140 @@ async function verifyEmptyPlanning(page, base) {
   assert.deepEqual(await json(project), saved);
 }
 
+async function verifyPreviewAudioWindow(page, base, media) {
+  const project = await createProject(page, base, '.app-header [data-action="new-project"]', '预演音轨按播放位置加载');
+  const { fps, revision } = await json(project);
+  let item = await json(`${project}/changes`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+      expected_revision: revision, change: { type: 'set_draft', draft: { ...draft, shots: [
+        { ...draft.shots[0], duration_frames: fps * 30 },
+        { ...draft.shots[1], duration_frames: fps * 1.5 },
+        { ...shotFixture('S03', '核对完毕'), duration_frames: fps * 30 },
+      ] } },
+    }),
+  });
+  const upload = async (kind, name, bytes, shotId, offset = 0) => {
+    const data = new FormData();
+    data.set('kind', kind);
+    data.set('file', new Blob([bytes]), name);
+    data.set('expected_revision', String(item.revision));
+    data.set('shot_id', shotId);
+    if (kind === 'audio') data.set('offset_frames', String(offset * fps));
+    const { project: updated, asset } = await json(`${project}/assets`, { method: 'POST', body: data });
+    item = updated;
+    return `${project}/media/${asset.id}`;
+  };
+  const wav = await readFile(media.audio);
+  const audioUrls = {};
+  for (const [name, shotId, offset] of [
+    ['ended', 'S01', 0], ['overlap', 'S01', 29], ['current', 'S02', 0.5],
+    ['broken', 'S02', 0.75], ['held', 'S02', 0], ['rolling', 'S03', 4.25], ['future', 'S03', 25],
+  ]) audioUrls[name] = await upload('audio', `${name}.wav`, wav, shotId, offset);
+  const middleImage = await upload('image', 'middle.png', await readFile(media.firstImage), 'S02');
+  const lastImage = await upload('image', 'last.png', await readFile(media.secondImage), 'S03');
+
+  await page.send('Page.reload');
+  await page.until(`document.querySelector('.overview-clip[data-id="S03"]')`, '重开有三镜的预演项目');
+  await page.click('[data-action="tab"][data-tab="preview"]');
+  await page.evaluate(`(() => {
+    const names = ${JSON.stringify(Object.fromEntries(Object.entries(audioUrls).map(([name, url]) => [url, name])))};
+    const observed = window.e2ePreviewAudio = { requested: [], canceled: [], starts: [] };
+    const fetchAudio = window.fetch;
+    window.fetch = (input, options) => {
+      const url = new URL(input instanceof Request ? input.url : input, location.href).href;
+      const name = names[url];
+      if (!name) return fetchAudio(input, options);
+      observed.requested.push({ name, frame: document.querySelector('#preview-seek').valueAsNumber });
+      if (name === 'broken') return Promise.resolve(new Response(null, { status: 503 }));
+      const signal = options?.signal ?? (input instanceof Request ? input.signal : undefined);
+      return fetchAudio(input, options).catch((error) => {
+        if (signal?.aborted) observed.canceled.push(name);
+        throw error;
+      });
+    };
+    const start = AudioBufferSourceNode.prototype.start;
+    AudioBufferSourceNode.prototype.start = function (when, offset, played) {
+      start.call(this, when, offset, played);
+      observed.starts.push({ length: this.buffer.duration, offset, played });
+    };
+  })()`);
+
+  const paused = new Map();
+  const observePaused = ({ data }) => {
+    const { method, params } = JSON.parse(data);
+    if (method === 'Fetch.requestPaused') paused.set(params.request.url, params.requestId);
+  };
+  const seek = (seconds) => page.evaluate(`(() => {
+    const control = document.querySelector('#preview-seek');
+    control.valueAsNumber = ${seconds * fps};
+    control.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  const waitImage = (id, url) => page.until(`(() => {
+    const image = document.querySelector('#preview-image');
+    return image?.dataset.shot === '${id}' && image.src === ${JSON.stringify(url)} && image.naturalWidth === 160;
+  })()`, `预演画面显示 ${id}`);
+  page.socket.addEventListener('message', observePaused);
+  try {
+    await page.send('Fetch.enable', { patterns: ['held', 'rolling', 'future'].map((name) => ({ urlPattern: audioUrls[name] })) });
+    await seek(30.5);
+    await waitImage('S02', middleImage);
+    assert.deepEqual(await page.evaluate('window.e2ePreviewAudio.requested'), []);
+    const requestedAt = await page.evaluate('performance.now()');
+    await page.click('#preview-play');
+    await retry(() => paused.has(audioUrls.held), '暂停一个真实的起播音频请求', signal);
+    const startedAt = await page.until(`document.querySelector('#preview-seek').valueAsNumber > ${30.5 * fps + 2}
+      && document.querySelector('#preview-play').textContent === '暂停' && performance.now()`, '当前音频未完成请求时画面已开始播放');
+    assert(startedAt - requestedAt < 2_000, '慢音轨保持挂起时应及时起播');
+    await page.until(`document.querySelector('#notifications')?.textContent.includes('broken.wav')`, '以文件名提示读取失败的声音');
+    const started = await page.until(`window.e2ePreviewAudio.starts.length >= 2 && window.e2ePreviewAudio`, '跨镜和当前音频都已排入播放');
+    const initialRequests = started.requested.map(({ name }) => name);
+    assert.deepEqual([...new Set(initialRequests.filter((name) => name !== 'rolling'))].sort(), ['broken', 'current', 'held', 'overlap']);
+    const overlap = started.starts.find((sound) => sound.offset >= 1.45);
+    const current = started.starts.find((sound) => sound.offset < 0.2);
+    assert(overlap && overlap.offset < 1.7, '跨镜音频从已流逝的约 1.5 秒处接续');
+    assert(current, '当前音频从开头附近播放');
+    for (const sound of [overlap, current]) {
+      assert.equal(sound.length, 2.5);
+      assert(Math.abs(sound.offset + sound.played - sound.length) < 0.001, '保留音频原有的结束位置');
+    }
+    await retry(() => paused.has(audioUrls.rolling), '随着播放继续才请求进入预取范围的声音', signal);
+    const rollingFrame = await page.evaluate(`window.e2ePreviewAudio.requested.find(({ name }) => name === 'rolling').frame`);
+    assert(rollingFrame >= 30.75 * fps - 2, '未来声音随着滚动窗口进入约 5 秒的范围');
+    await waitImage('S03', lastImage);
+    assert(!paused.has(audioUrls.future), '远处音频未阻塞即时预演');
+
+    await seek(32.5);
+    await page.until(`['held', 'rolling'].every((name) => window.e2ePreviewAudio.canceled.includes(name))
+      && document.querySelector('#preview-play').textContent === '播放'`, '拖动定位会取消前一轮的真实请求');
+    assert.equal(await page.evaluate('window.e2ePreviewAudio.starts.length'), 2, '两个可用音轨各调度一次');
+    await seek(56.25);
+    await page.click('#preview-play');
+    await retry(() => paused.has(audioUrls.future), '推进到窗口内才发出远处音频请求', signal);
+    await page.click('#preview-play');
+    await page.until(`window.e2ePreviewAudio.canceled.includes('future')
+      && document.querySelector('#preview-play').textContent === '播放'`, '暂停取消刚开始加载的声音');
+    assert.equal(await page.evaluate('window.e2ePreviewAudio.starts.length'), 2, '定位和暂停以后没有旧声音进入播放');
+
+    paused.delete(audioUrls.future);
+    await seek(56.25);
+    await page.click('#preview-play');
+    const requestId = await retry(() => paused.get(audioUrls.future), '重新播放时发出新的音频请求', signal);
+    const resumedFrame = await page.until(`document.querySelector('#preview-seek').valueAsNumber >= ${57 * fps}
+      && document.querySelector('#preview-seek').valueAsNumber`, '挂起的声音已晚于计划起点');
+    await page.send('Fetch.continueRequest', { requestId });
+    const late = await page.until(`window.e2ePreviewAudio.starts[2]`, '迟到的音频加入当前预演');
+    const elapsed = resumedFrame / fps - 56.5;
+    assert(late.offset >= elapsed - 1 / fps && late.offset < elapsed + 0.5, '迟到的声音从已流逝处接入');
+    assert.equal(late.length, 2.5);
+    assert(Math.abs(late.offset + late.played - late.length) < 0.001, '迟到接入保持声音原有结束位置');
+    assert.equal(await page.evaluate(`window.e2ePreviewAudio.requested.some(({ name }) => name === 'ended')`), false, '已结束的声音始终没有下载');
+    await page.click('#preview-play');
+  } finally {
+    page.socket.removeEventListener('message', observePaused);
+    await page.send('Fetch.disable');
+  }
+}
+
 async function run() {
   const directory = await mkdtemp(join(tmpdir(), 'director-console-e2e-'));
   const env = { ...process.env, TMPDIR: directory };
@@ -1384,6 +1518,7 @@ async function run() {
     const saved = await json(project);
     assert.equal(saved.assets.length, 8);
     await verifyEmptyPlanning(page, base);
+    await verifyPreviewAudioWindow(page, base, media);
     assert.deepEqual(page.exceptions, [], '浏览器运行异常');
   } finally {
     try {
@@ -1408,7 +1543,7 @@ for (const [name, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
 try {
   await run();
   signal.throwIfAborted();
-  console.log('项目创建、空总览规划、时间轴及自定义轨、主参考图、并发保存、离开编辑保护、生成批次与接力、有声预演、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
+  console.log('项目创建、空总览规划、时间轴及自定义轨、主参考图、并发保存、离开编辑保护、生成批次与接力、有声预演及音轨加载、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
 } catch (error) {
   console.error(signal.aborted ? signal.reason.message : error);
   process.exitCode ||= 1;

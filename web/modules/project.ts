@@ -62,6 +62,7 @@ export interface CustomTrackEntry {
 export interface CustomTrack { id: string; title: string; entries: CustomTrackEntry[] }
 export interface Project extends ProjectSummary { premise: string; fps: number; draft: Draft; assets: Asset[]; audio: AudioCue[]; generation_batches: GenerationBatch[]; custom_tracks: CustomTrack[] }
 export interface TimedShot { shot: Shot; start: number; end: number }
+export interface TimedAudioCue { cue: AudioCue; shot: Shot; asset?: Asset; start: number; end?: number }
 interface SceneGroup { scene: Scene; shots: Shot[]; start: number; end: number }
 export type Change =
   | { type: 'edit_draft'; draft: Draft }
@@ -120,6 +121,20 @@ export function timedShots(item: Project): TimedShot[] {
     const timing = { shot, start, end };
     start = end;
     return timing;
+  });
+}
+
+export function timedAudioCues(item: Project, timing = timedShots(item)): TimedAudioCue[] {
+  const byShot = new Map(timing.map((part) => [part.shot.id, part]));
+  const byAsset = new Map(item.assets.map((asset) => [asset.id, asset]));
+  const total = timing.at(-1)?.end ?? 0;
+  return item.audio.flatMap((cue) => {
+    const part = byShot.get(cue.shot_id);
+    if (!part) return [];
+    const asset = byAsset.get(cue.asset_id);
+    const start = part.start + cue.offset_frames;
+    const end = asset?.duration_ms ? Math.min(total, start + asset.duration_ms * item.fps / 1000) : undefined;
+    return [{ cue, shot: part.shot, asset, start, end }];
   });
 }
 

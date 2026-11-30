@@ -1,4 +1,4 @@
-import { assetById, mediaUrl, referenceImage, timedShots } from './project.js';
+import { assetById, mediaUrl, referenceImage, timedAudioCues, timedShots } from './project.js';
 import type { Project, Shot } from './project.js';
 import { escapeHtml, frameSeconds, noShots, stagePlaceholder, timecode } from './view.js';
 
@@ -30,14 +30,65 @@ export function audioPanel(project: Project, shot: Shot, cueId?: string): string
   </section>`;
 }
 
+const primeSeconds = 0.4;
+const startupBudgetMs = 700;
+const lookaheadSeconds = 5;
+const lookaheadIntervalMs = 250;
+const maxAudioLoads = 4;
+const maxDecodedBytes = 64 * 1024 * 1024;
+
+interface PlaybackCue {
+  shotId: string;
+  name: string;
+  url?: string;
+  start: number;
+  end: number;
+}
+
+interface PlaybackRun {
+  fps: number;
+  startFrame: number;
+  endFrame: number;
+  context?: AudioContext;
+  startTime?: number;
+  cancel: AbortController;
+  cues: PlaybackCue[];
+  cursor: number;
+  timer?: number;
+  loads: Map<string, Promise<AudioBuffer>>;
+  ready: { cue: PlaybackCue; buffer: AudioBuffer }[];
+  sources: Set<AudioBufferSourceNode>;
+}
+
+function waitBounded(task: Promise<unknown>, signal: AbortSignal, timeout: number): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    function cleanup() {
+      window.clearTimeout(timer);
+      signal.removeEventListener('abort', stop);
+    }
+    function stop() {
+      cleanup();
+      resolve(false);
+    }
+    const timer = window.setTimeout(stop, timeout);
+    signal.addEventListener('abort', stop, { once: true });
+    task.then(() => {
+      cleanup();
+      resolve(true);
+    }, (error) => {
+      cleanup();
+      reject(error);
+    });
+    if (signal.aborted) stop();
+  });
+}
+
 export class Preview {
   frame = 0;
-  private loading = false;
-  private generation = 0;
   private context?: AudioContext;
-  private readonly buffers = new Map<string, Promise<AudioBuffer>>();
-  private sources: AudioBufferSourceNode[] = [];
-  private playing?: { startTime: number; startFrame: number; item: Project; end: number };
+  private readonly buffers = new Map<string, { buffer: AudioBuffer; bytes: number }>();
+  private decodedBytes = 0;
+  private run?: PlaybackRun;
   private animation = 0;
 
   constructor(
@@ -47,77 +98,184 @@ export class Preview {
     private readonly notify: (message: string, error?: boolean) => void,
   ) {}
 
-  get active(): boolean { return !!this.playing || this.loading; }
+  get active(): boolean { return this.run !== undefined; }
 
-  private buffer(url: string, context: AudioContext): Promise<AudioBuffer> {
-    let buffer = this.buffers.get(url);
-    if (!buffer) {
-      buffer = fetch(url).then(async (response) => {
-        if (!response.ok) throw new Error(`读取声音失败（${response.status}）`);
-        return context.decodeAudioData(await response.arrayBuffer());
-      }).catch((error) => {
-        this.buffers.delete(url);
-        throw error;
-      });
-      this.buffers.set(url, buffer);
+  private cachedBuffer(url: string): AudioBuffer | undefined {
+    const entry = this.buffers.get(url);
+    if (entry) {
+      this.buffers.delete(url);
+      this.buffers.set(url, entry);
     }
+    return entry?.buffer;
+  }
+
+  private rememberBuffer(url: string, buffer: AudioBuffer): void {
+    const bytes = buffer.length * buffer.numberOfChannels * Float32Array.BYTES_PER_ELEMENT;
+    if (bytes > maxDecodedBytes) return;
+    for (const [key, entry] of this.buffers) {
+      if (this.decodedBytes + bytes <= maxDecodedBytes) break;
+      this.buffers.delete(key);
+      this.decodedBytes -= entry.bytes;
+    }
+    this.buffers.set(url, { buffer, bytes });
+    this.decodedBytes += bytes;
+  }
+
+  private async readBuffer(url: string, run: PlaybackRun): Promise<AudioBuffer> {
+    const signal = AbortSignal.any([run.cancel.signal, AbortSignal.timeout(12_000)]);
+    const response = await fetch(url, { signal });
+    if (!response.ok) throw new Error(`读取声音失败（${response.status}）`);
+    const data = await response.arrayBuffer();
+    signal.throwIfAborted();
+    const buffer = await run.context!.decodeAudioData(data);
+    signal.throwIfAborted();
+    this.rememberBuffer(url, buffer);
     return buffer;
+  }
+
+  private warn(run: PlaybackRun, cue: PlaybackCue): void {
+    if (this.run === run) this.notify(`镜头 ${cue.shotId} 的临时声音「${cue.name}」读取失败`, true);
+  }
+
+  private fillWindow(run: PlaybackRun, until: number): Promise<void>[] {
+    const position = this.currentFrame(run) / run.fps;
+    const launched: Promise<void>[] = [];
+    while (run.cursor < run.cues.length) {
+      const cue = run.cues[run.cursor];
+      if (cue.start > until) break;
+      if (cue.end <= position) {
+        run.cursor++;
+        continue;
+      }
+      if (!cue.url) {
+        this.warn(run, cue);
+        run.cursor++;
+        continue;
+      }
+      const cached = this.cachedBuffer(cue.url);
+      if (cached) {
+        this.acceptBuffer(run, cue, cached);
+      } else {
+        let load = run.loads.get(cue.url);
+        if (!load) {
+          if (run.loads.size >= maxAudioLoads) break;
+          const url = cue.url;
+          load = this.readBuffer(url, run).finally(() => run.loads.delete(url));
+          run.loads.set(url, load);
+        }
+        launched.push(load.then((buffer) => this.acceptBuffer(run, cue, buffer), () => this.warn(run, cue)));
+      }
+      run.cursor++;
+    }
+    return launched;
+  }
+
+  private acceptBuffer(run: PlaybackRun, cue: PlaybackCue, buffer: AudioBuffer): void {
+    if (this.run !== run) return;
+    const { context, startTime } = run;
+    if (startTime === undefined) {
+      run.ready.push({ cue, buffer });
+      return;
+    }
+    if (!context) return;
+    const now = context.currentTime;
+    const position = run.startFrame / run.fps;
+    const first = Math.max(cue.start, position + Math.max(0, now - startTime));
+    const last = Math.min(run.endFrame / run.fps, cue.start + buffer.duration);
+    if (first >= last) return;
+    let source: AudioBufferSourceNode | undefined;
+    try {
+      source = context.createBufferSource();
+      source.buffer = buffer;
+      source.connect(context.destination);
+      source.start(Math.max(now, startTime + first - position), first - cue.start, last - first);
+      const node = source;
+      node.onended = () => {
+        run.sources.delete(node);
+        node.onended = null;
+        node.disconnect();
+      };
+      run.sources.add(node);
+    } catch {
+      source?.disconnect();
+      this.warn(run, cue);
+    }
+  }
+
+  private schedule(run: PlaybackRun): void {
+    if (this.run !== run || !run.context) return;
+    const position = this.currentFrame(run) / run.fps;
+    this.fillWindow(run, position + lookaheadSeconds);
+    if (run.cursor < run.cues.length) {
+      // Web Audio needs new buffers even when background tabs stop drawing frames.
+      run.timer = window.setTimeout(() => this.schedule(run), lookaheadIntervalMs);
+    }
   }
 
   async play(item: Project): Promise<void> {
     const timing = timedShots(item);
-    const end = timing.at(-1)?.end ?? 0;
-    if (!end || this.active) return;
-    if (this.frame >= end) this.frame = 0;
-    const generation = ++this.generation;
-    this.loading = true;
+    const endFrame = timing.at(-1)?.end ?? 0;
+    if (!endFrame || this.active) return;
+    if (this.frame >= endFrame) this.frame = 0;
+    const position = this.frame / item.fps;
+    const cues = timedAudioCues(item, timing).map(({ cue, asset, start, end }) => ({
+      shotId: cue.shot_id,
+      name: asset?.name ?? cue.asset_id,
+      url: asset?.kind === 'audio' ? mediaUrl(item, asset.id) : undefined,
+      start: start / item.fps,
+      end: (end ?? endFrame) / item.fps,
+    })).filter((cue) => cue.end > position && cue.start < endFrame / item.fps)
+      .sort((first, second) => first.start - second.start);
+    const run: PlaybackRun = {
+      fps: item.fps, startFrame: this.frame, endFrame, cues, cursor: 0,
+      cancel: new AbortController(), loads: new Map(), ready: [], sources: new Set(),
+    };
+    this.run = run;
     this.refresh();
-    try {
-      const context = this.context ??= new AudioContext();
-      await context.resume();
-      const cues = await Promise.allSettled(item.audio.map(async (cue) => {
-        const shot = timing.find((entry) => entry.shot.id === cue.shot_id)!;
-        const buffer = await this.buffer(mediaUrl(item, cue.asset_id), context);
-        return { buffer, start: (shot.start + cue.offset_frames) / item.fps };
-      }));
-      if (generation !== this.generation) return;
-      const unavailable = cues.filter((cue) => cue.status === 'rejected').length;
-      if (unavailable) this.notify(`${unavailable} 段临时声音读取失败`, true);
-      const position = this.frame / item.fps;
-      const startTime = context.currentTime + 0.05;
-      for (const cue of cues) {
-        if (cue.status !== 'fulfilled') continue;
-        const { buffer, start } = cue.value;
-        const first = Math.max(position, start);
-        const last = Math.min(end / item.fps, start + buffer.duration);
-        if (first >= last) continue;
-        const source = context.createBufferSource();
-        source.buffer = buffer;
-        source.connect(context.destination);
-        source.start(startTime + first - position, first - start, last - first);
-        this.sources.push(source);
+
+    const deadline = performance.now() + startupBudgetMs;
+    if (cues.length) {
+      try {
+        if (!this.context || this.context.state === 'closed') this.context = new AudioContext();
+        const context = this.context;
+        if (context.state !== 'running') {
+          await waitBounded(context.resume(), run.cancel.signal, startupBudgetMs);
+        }
+        if (this.run !== run) return;
+        if (context.state !== 'running') throw new Error('声音输出不可用');
+        run.context = context;
+      } catch {
+        if (this.run !== run) return;
+        this.notify('声音输出不可用，继续无声预演', true);
       }
-      this.loading = false;
-      this.playing = { startTime, startFrame: this.frame, item, end };
-      this.tick();
-    } catch (error) {
-      if (generation !== this.generation) return;
-      this.pause();
-      this.notify(error instanceof Error ? error.message : String(error), true);
     }
+    if (run.context) {
+      const prime = this.fillWindow(run, position + primeSeconds);
+      const remaining = deadline - performance.now();
+      if (prime.length && remaining > 0) {
+        await waitBounded(Promise.all(prime), run.cancel.signal, remaining);
+      }
+    }
+    if (this.run !== run) return;
+    run.startTime = run.context ? run.context.currentTime + 0.05 : performance.now() / 1000;
+    for (const { cue, buffer } of run.ready) this.acceptBuffer(run, cue, buffer);
+    run.ready = [];
+    this.schedule(run);
+    this.tick();
   }
 
-  private currentFrame(): number {
-    const playback = this.playing;
-    if (!playback) return this.frame;
-    const elapsed = Math.max(0, this.context!.currentTime - playback.startTime);
-    return Math.min(playback.end, playback.startFrame + elapsed * playback.item.fps);
+  private currentFrame(run = this.run): number {
+    if (!run || run.startTime === undefined) return this.frame;
+    const now = run.context ? run.context.currentTime : performance.now() / 1000;
+    const elapsed = Math.max(0, now - run.startTime);
+    return Math.min(run.endFrame, run.startFrame + elapsed * run.fps);
   }
 
   private tick = (): void => {
-    if (!this.playing) return;
-    this.frame = this.currentFrame();
-    if (this.frame >= this.playing.end) {
+    const run = this.run;
+    if (!run) return;
+    this.frame = this.currentFrame(run);
+    if (this.frame >= run.endFrame) {
       this.pause();
       return;
     }
@@ -126,16 +284,21 @@ export class Preview {
   };
 
   pause(): void {
-    this.frame = this.currentFrame();
-    this.generation++;
-    this.loading = false;
-    this.playing = undefined;
-    cancelAnimationFrame(this.animation);
-    for (const source of this.sources) {
-      source.stop();
-      source.disconnect();
+    const run = this.run;
+    if (run) {
+      this.frame = this.currentFrame(run);
+      this.run = undefined;
+      run.cancel.abort();
+      window.clearTimeout(run.timer);
+      cancelAnimationFrame(this.animation);
+      for (const source of run.sources) {
+        source.onended = null;
+        source.stop();
+        source.disconnect();
+      }
+      run.sources.clear();
+      run.ready = [];
     }
-    this.sources = [];
     this.refresh();
   }
 
@@ -155,7 +318,7 @@ export class Preview {
     const clock = this.root.querySelector<HTMLElement>('#preview-clock')!;
     if (clock.textContent !== position) clock.textContent = position;
     const play = this.root.querySelector<HTMLButtonElement>('#preview-play')!;
-    const label = this.loading ? '取消加载' : this.playing ? '暂停' : '播放';
+    const label = !this.run ? '播放' : this.run.startTime === undefined ? '取消加载' : '暂停';
     if (play.textContent !== label) play.textContent = label;
     const sequence = timedShots(project);
     const current = sequence.find(({ end }) => this.frame < end) ?? sequence.at(-1)!;
