@@ -1,12 +1,14 @@
 import { assetById, latestTake, mediaUrl, referenceImage, selectedTake, takeDurationMs } from './project.js';
-import type { Asset, Change, Project, Shot, Take } from './project.js';
+import type { Asset, Change, Project, ReviewRegion, Shot, Take } from './project.js';
+import { bindReviewRegion, readReviewMark, showReviewRegion } from './review-region.js';
 import { escapeHtml, noShots, stagePlaceholder, statusClass, statuses, takeCode, timecode, videoTiming } from './view.js';
 
 export function videoPlayer(item: Project, shot: Shot, take: Take, asset: Asset, art?: Asset, id = 'review-video'): string {
   const range = take.source_range;
   const behavior = range ? `preload="auto" data-range-start-ms="${range.start_ms}" data-range-end-ms="${range.end_ms}" data-source-hidden`
     : 'controls preload="metadata"';
-  const video = `<video id="${escapeHtml(id)}" ${behavior} playsinline data-asset="${escapeHtml(asset.id)}" data-take-id="${escapeHtml(take.id)}" src="${escapeHtml(mediaUrl(item, asset.id))}" ${art ? `poster="${escapeHtml(mediaUrl(item, art.id))}"` : ''} aria-label="${escapeHtml(shot.title)} ${takeCode(take)}"></video>`;
+  const video = `<video id="${escapeHtml(id)}" ${behavior} playsinline data-asset="${escapeHtml(asset.id)}" data-take-id="${escapeHtml(take.id)}" src="${escapeHtml(mediaUrl(item, asset.id))}" ${art ? `poster="${escapeHtml(mediaUrl(item, art.id))}"` : ''} aria-label="${escapeHtml(shot.title)} ${takeCode(take)}"></video>
+    <div class="review-region-surface" data-review-surface aria-hidden="true" hidden><div class="review-region-box" data-review-box hidden></div></div>`;
   if (!range) return video;
   const duration = range.end_ms - range.start_ms;
   return `${video}<div class="review-range-controls" role="group" aria-label="片段播放">
@@ -51,9 +53,17 @@ export function reviewPanel(item: Project, shot: Shot, take: Take | undefined): 
     const name = assetById(item, entry.asset_id)?.name ?? '素材缺失';
     return `<li><button class="take-button" type="button" data-action="take" data-id="${escapeHtml(entry.id)}" aria-current="${entry.id === take.id}" title="${escapeHtml(name)}"><span class="take-id">${takeCode(entry)}</span><span class="take-name">${escapeHtml(name)}</span><span class="status-${statusClass(entry.status)}">${statuses[entry.status]}${shot.selected_take_id === entry.id ? ' · 选用' : ''}${latest?.id === entry.id ? ' · 最新' : ''}</span></button></li>`;
   }).join('');
-  const notes = take.comments.map((comment) => `<li class="note"><button type="button" class="note-time meta" data-action="seek-video" data-ms="${comment.at_ms}">${timecode(comment.at_ms, true)}</button><p>${escapeHtml(comment.text)}</p></li>`).join('');
+  const notes = take.comments.map((comment) => {
+    const time = timecode(comment.at_ms, true);
+    const region = comment.region ? ` data-review-region="${escapeHtml(JSON.stringify(comment.region))}" aria-label="定位到 ${time} 的画面框选"` : '';
+    return `<li class="note"><button type="button" class="note-time meta" data-action="seek-video" data-ms="${comment.at_ms}"${region}>${time}</button>${comment.region ? ' <span class="meta">画面框选</span>' : ''}<p>${escapeHtml(comment.text)}</p></li>`;
+  }).join('');
   return `<section class="inspector-section"><h3>视频版本</h3><ul class="take-list">${choices}</ul></section>
     <section class="inspector-section"><h3>${takeCode(take)} 审查意见</h3><form class="stack" data-form="comment">
+      <input type="hidden" name="region_mark">
+      <div class="actions"><button type="button" class="button button-small" data-action="draw-review-region" aria-pressed="false" disabled>框选画面</button>
+        <button type="button" class="button button-small" data-action="clear-review-region" hidden>清除框选</button></div>
+      <p class="meta" data-review-region-status role="status" hidden></p>
       <label class="field">时间点 <output id="review-clock" class="meta">00:00.000</output><textarea name="text" rows="3" placeholder="写下这版视频需要调整的地方" required></textarea></label>
       <div class="actions"><button type="submit" class="button">添加意见</button></div>
     </form>${notes ? `<ul class="notes">${notes}</ul>` : ''}</section>
@@ -191,7 +201,7 @@ function bindRange(video: HTMLVideoElement, remembered: number | undefined, noti
   settle();
 }
 
-export function restoreVideo(position: ReturnType<typeof videoPosition>, notify: (message: string, error: boolean) => void): void {
+export function restoreVideo(position: ReturnType<typeof videoPosition>, notify: (message: string, error: boolean) => void): (() => void) | undefined {
   const active = currentVideo();
   for (const video of document.querySelectorAll<HTMLVideoElement>('video#review-video, video#timeline-review-video')) {
     const remembered = active === video && position.take === video.dataset.takeId ? position.time : undefined;
@@ -204,17 +214,22 @@ export function restoreVideo(position: ReturnType<typeof videoPosition>, notify:
       if (video === currentVideo()) notify('浏览器无法播放这个视频。请试试 H.264 编码的 MP4。', true);
     });
   }
+  const form = document.querySelector<HTMLFormElement>('form[data-form="comment"]');
+  if (active && form) return bindReviewRegion(active, form, () => reviewOffsetMs(active));
 }
 
-export function seekVideo(milliseconds: number): void {
+export function seekVideo(milliseconds: number, region?: ReviewRegion): void {
   const video = currentVideo();
   if (!video) return;
   video.pause();
   video.currentTime = (milliseconds + Number(video.dataset.rangeStartMs ?? 0)) / 1000;
+  showReviewRegion(video, milliseconds, region);
 }
 
-export function reviewComment(shot: Shot, take: Take, text: string): Change {
+export function reviewComment(shot: Shot, take: Take, text: string, form: HTMLFormElement): Change {
   const video = currentVideo();
   video?.pause();
-  return { type: 'add_comment', shot_id: shot.id, take_id: take.id, at_ms: video ? reviewOffsetMs(video) : 0, text };
+  const mark = readReviewMark(form);
+  const at = mark?.atMs ?? (video ? reviewOffsetMs(video) : 0);
+  return { type: 'add_comment', shot_id: shot.id, take_id: take.id, at_ms: at, text, region: mark?.region };
 }

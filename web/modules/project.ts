@@ -5,7 +5,8 @@ export type TakeStatus = 'pending' | 'approved' | 'changes_requested';
 export interface ProjectSummary { id: string; title: string; revision: number }
 export interface Entity { id: string; name: string; description: string }
 export interface Scene { id: string; title: string; location_id: string; description: string }
-interface Comment { id: string; at_ms: number; text: string }
+export interface ReviewRegion { left: number; top: number; right: number; bottom: number }
+interface Comment { id: string; at_ms: number; text: string; region?: ReviewRegion | null }
 export interface SourceRange { batch_id: string; from_frame: number; to_frame: number; start_ms: number; end_ms: number }
 export interface Take {
   id: string;
@@ -78,7 +79,7 @@ export type Change =
   | { type: 'remove_audio'; cue_id: string }
   | { type: 'set_take_status'; shot_id: string; take_id: string; status: TakeStatus }
   | { type: 'select_take'; shot_id: string; take_id: string }
-  | { type: 'add_comment'; shot_id: string; take_id: string; at_ms: number; text: string };
+  | { type: 'add_comment'; shot_id: string; take_id: string; at_ms: number; text: string; region?: ReviewRegion };
 
 export function projectUrl(id: string): string {
   return `/api/projects/${encodeURIComponent(id)}`;

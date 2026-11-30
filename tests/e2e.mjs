@@ -13,6 +13,7 @@ const target = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target');
 const binary = join(target, 'debug', 'director-console');
 const title = '浏览器验收项目';
 const note = '请核对这一帧的构图。';
+const regionNote = '画框内的道具需要向左调整。';
 const signals = new AbortController();
 const signal = signals.signal;
 
@@ -97,8 +98,10 @@ async function generateMedia(directory, env) {
     await generate('-f', 'lavfi', '-i', `color=c=${color}:s=160x90`, '-frames:v', '1', '-threads', '1', output);
   }
   await generate('-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2.5', paths.audio);
-  for (const [color, output, frames] of [['blue', paths.firstVideo, 36], ['green', paths.secondVideo, 36], ['blue', paths.roundedVideo, 37]]) {
-    await generate('-f', 'lavfi', '-i', `color=c=${color}:s=160x90:r=24`, '-frames:v', String(frames),
+  for (const [color, size, output, frames] of [
+    ['blue', '90x160', paths.firstVideo, 36], ['green', '160x90', paths.secondVideo, 36], ['blue', '160x90', paths.roundedVideo, 37],
+  ]) {
+    await generate('-f', 'lavfi', '-i', `color=c=${color}:s=${size}:r=24`, '-frames:v', String(frames),
       '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads', '1', '-movflags', '+faststart', output);
   }
   await generate('-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=2',
@@ -536,6 +539,116 @@ async function verifyPreferredTake(page, project) {
   assert.deepEqual(await json(project), before, '显式查看最新版保留原来的交剪选用');
 }
 
+const reviewRegionGeometry = `(() => {
+  const video = document.querySelector('.main-panel #review-video');
+  if (!video?.videoWidth || !video.videoHeight) return null;
+  const rect = (element) => {
+    if (!element?.getClientRects().length || getComputedStyle(element).visibility !== 'visible') return null;
+    const { left, top, width, height } = element.getBoundingClientRect();
+    return width > 0 && height > 0 ? { left, top, width, height } : null;
+  };
+  const area = rect(video);
+  if (!area) return null;
+  const scale = Math.min(area.width / video.videoWidth, area.height / video.videoHeight);
+  const width = video.videoWidth * scale;
+  const height = video.videoHeight * scale;
+  const content = { left: area.left + (area.width - width) / 2, top: area.top + (area.height - height) / 2, width, height };
+  const stage = video.closest('.stage');
+  return { area, content, surface: rect(stage?.querySelector('[data-review-surface]')), box: rect(stage?.querySelector('[data-review-box]')) };
+})()`;
+
+async function assertReviewRegion(page, region) {
+  const { content, box } = await page.until(`(() => {
+    const geometry = ${reviewRegionGeometry};
+    if (!geometry?.box || !geometry.surface) return false;
+    return Object.keys(geometry.content).every((key) => Math.abs(geometry.surface[key] - geometry.content[key]) < 2) && geometry;
+  })()`, '视频上显示保存的矩形');
+  const projected = {
+    left: content.left + content.width * region.left / 10_000,
+    top: content.top + content.height * region.top / 10_000,
+    width: content.width * (region.right - region.left) / 10_000,
+    height: content.height * (region.bottom - region.top) / 10_000,
+  };
+  for (const [key, value] of Object.entries(projected)) {
+    assert(Math.abs(box[key] - value) < 2, `矩形 ${key} 为 ${box[key]}，预期 ${value}`);
+  }
+  return content;
+}
+
+async function drawReviewRegion(page) {
+  await page.click('[data-action="draw-review-region"]');
+  await page.until(`document.querySelector('.main-panel [data-review-surface][data-drawing]')`, '画框表面接收指针');
+  await page.evaluate(`document.querySelector('.main-panel #review-video').scrollIntoView({ block: 'center' })`);
+  const { area, content, surface } = await page.until(`(() => {
+    const geometry = ${reviewRegionGeometry};
+    return geometry?.surface && geometry;
+  })()`, '测出实际画面范围');
+  assert(area.width - content.width > 20, '竖屏素材在横屏舞台两侧留有空白');
+  for (const [key, value] of Object.entries(content)) {
+    assert(Math.abs(surface[key] - value) < 2, `指针表面 ${key} 与解码画面吻合`);
+  }
+  const point = (x, y) => ({ x: Math.round(surface.left + surface.width * x), y: Math.round(surface.top + surface.height * y) });
+  const start = point(0.76, 0.70);
+  const end = point(0.20, 0.24);
+  const barX = Math.round((area.left + content.left) / 2);
+  const hit = (x, y) => page.evaluate(`Boolean(document.elementFromPoint(${x}, ${y})?.closest('[data-review-surface]'))`);
+  assert.equal(await hit(barX, end.y), false, '左右留白不会变成可圈选画面');
+  assert.equal(await hit(start.x, start.y), true, '鼠标会命中实际画面内的圈选层');
+  await page.send('Input.dispatchMouseEvent', { ...start, type: 'mouseMoved' });
+  await page.send('Input.dispatchMouseEvent', { ...start, type: 'mousePressed', button: 'left', clickCount: 1 });
+  await page.send('Input.dispatchMouseEvent', { ...end, type: 'mouseMoved', buttons: 1 });
+  await page.send('Input.dispatchMouseEvent', { ...end, type: 'mouseReleased', button: 'left', clickCount: 1 });
+  return {
+    left: Math.round((end.x - surface.left) / surface.width * 10_000),
+    top: Math.round((end.y - surface.top) / surface.height * 10_000),
+    right: Math.round((start.x - surface.left) / surface.width * 10_000),
+    bottom: Math.round((start.y - surface.top) / surface.height * 10_000),
+  };
+}
+
+async function verifyRegionComment(page, project) {
+  const video = `document.querySelector('#review-video')`;
+  const textarea = `document.querySelector('form[data-form="comment"] textarea')`;
+  await page.evaluate(`${video}.currentTime = 0.875`);
+  await page.until(`!${video}.seeking && document.querySelector('#review-clock')?.value === '00:00.875'`, '定位矩形批注画面');
+  await page.evaluate(`(() => {
+    const input = ${textarea};
+    input.value = ${JSON.stringify(regionNote)};
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  const first = await drawReviewRegion(page);
+  await assertReviewRegion(page, first);
+  assert.equal(await page.evaluate(`document.activeElement === ${textarea}`), true, '画框后直接在旁边的意见框输入');
+  await page.click('[data-action="clear-review-region"]');
+  await page.until(`!(${reviewRegionGeometry})?.box`, '清除未保存的矩形');
+  assert.equal(await page.evaluate(`${textarea}.value`), regionNote);
+  assert.equal(await page.evaluate(`${video}.currentTime`), 0.875);
+
+  const expected = await drawReviewRegion(page);
+  await assertReviewRegion(page, expected);
+  await page.click('form[data-form="comment"] button[type="submit"]');
+  const savedComment = '.note-time[data-ms="875"]';
+  await page.until(`document.querySelector(${JSON.stringify(savedComment)})`, '保存带画框的审查意见');
+  const { draft } = await json(project);
+  const comments = draft.shots.find(({ id }) => id === 'S01').takes.find(({ version }) => version === 1).comments;
+  const plain = comments.find(({ at_ms }) => at_ms === 625);
+  const visual = comments.find(({ at_ms }) => at_ms === 875);
+  assert.equal(plain.text, note);
+  assert.equal(plain.region ?? null, null);
+  assert.equal(visual.text, regionNote);
+  for (const [key, value] of Object.entries(expected)) {
+    assert(Number.isInteger(visual.region[key]) && Math.abs(visual.region[key] - value) <= 10, `保存画框坐标 ${key} 使用万分比`);
+  }
+  await assertReviewRegion(page, visual.region);
+  await page.evaluate(`${video}.currentTime = 0.25`);
+  await page.until(`!${video}.seeking && ${video}.currentTime === 0.25`, '跳离画框批注时间');
+  assert.equal(await page.evaluate(`Boolean((${reviewRegionGeometry})?.box)`), false, '离开批注时间后不覆盖别的画面');
+  await page.click(savedComment);
+  await page.until(`!${video}.seeking && ${video}.currentTime === 0.875`, '同版本回到矩形批注的时间');
+  await assertReviewRegion(page, visual.region);
+  return visual.region;
+}
+
 async function verifyReview(page, project, media, alternateReference) {
   await openGalleryReference(page, '#inspector', 1);
   assert.equal(await dialogReference(page, '2 / 2'), alternateReference);
@@ -563,12 +676,17 @@ async function verifyReview(page, project, media, alternateReference) {
     form.requestSubmit();
   })()`);
   await page.until(`document.querySelector('.note p')?.textContent === ${JSON.stringify(note)}`, '保存批注');
+  const region = await verifyRegionComment(page, project);
   await page.click('[data-action="take-status"][data-status="approved"]');
   await page.click('[data-action="select-take"]');
   await page.until(`document.querySelector('[data-action="select-take"]:disabled')?.textContent === '已选用'`, '选用通过的 v01');
   await page.upload('video', media.secondVideo);
   await page.until(`document.querySelector('.take-button[aria-current="true"] .take-id')?.textContent === 'v02'`, 'v02 独立版本');
   assert.equal(await page.evaluate(`document.querySelectorAll('.note').length`), 0);
+  await page.until(`document.querySelector('#review-video')?.readyState >= 2`, '载入 v02 视频');
+  await page.evaluate(`document.querySelector('#review-video').currentTime = 0.875`);
+  await page.until(`!document.querySelector('#review-video').seeking && document.querySelector('#review-video').currentTime === 0.875`, 'v02 定位到相同时间');
+  assert.equal(await page.evaluate(`Boolean((${reviewRegionGeometry})?.box)`), false, 'v02 不带入 v01 的矩形');
   await verifyPrimaryReference(page, project, alternateReference);
   await verifyPreferredTake(page, project);
   await page.click('[data-action="take-status"][data-status="approved"]');
@@ -585,10 +703,25 @@ async function verifyReview(page, project, media, alternateReference) {
   await page.until(`document.querySelector('.take-button[aria-current="true"]')?.textContent.includes('选用')`, '审查页定位已选版本');
   await page.click('.take-list li:nth-child(1) .take-button');
   assert.match(await page.evaluate(`document.querySelector('.take-button[aria-current="true"]').textContent`), /返工/);
-  assert.equal(await page.evaluate(`document.querySelector('.note p').textContent`), note);
-  assert.equal(await page.evaluate(`document.querySelector('.note-time').textContent`), '00:00.625');
-  await page.click('.note-time');
+  assert.equal(await page.evaluate(`document.querySelector('.note-time[data-ms="625"]').closest('.note').querySelector('p').textContent`), note);
+  assert.equal(await page.evaluate(`document.querySelector('.note-time[data-ms="625"]').textContent`), '00:00.625');
+  await page.click('.note-time[data-ms="625"]');
   await page.until(`document.querySelector('#review-video')?.currentTime === 0.625`, '点击批注跳回原时间');
+  await page.click('.note-time[data-ms="875"]');
+  await page.until(`document.querySelector('#review-video')?.currentTime === 0.875 && !document.querySelector('#review-video').seeking`, '刷新后重新定位矩形批注');
+  const original = await assertReviewRegion(page, region);
+  const originalWidth = await page.evaluate('innerWidth');
+  const width = originalWidth >= 1000 ? 800 : 1180;
+  await page.send('Emulation.setDeviceMetricsOverride', { width, height: 820, deviceScaleFactor: 1, mobile: false });
+  try {
+    await page.until(`innerWidth === ${width}`, '切换窗口宽度');
+    const resized = await assertReviewRegion(page, region);
+    assert(Math.abs(resized.width - original.width) > 20, '窗口变化后画面尺寸改变，矩形仍跟随画面比例');
+  } finally {
+    await page.send('Emulation.clearDeviceMetricsOverride');
+  }
+  await page.until(`innerWidth === ${originalWidth}`, '恢复原窗口宽度');
+  await assertReviewRegion(page, region);
 }
 
 async function readExport(downloads, env) {
@@ -758,13 +891,19 @@ async function seedReviewReadiness(page, base, media) {
   return { project, item, cases };
 }
 
-async function verifyReviewReadiness(page, base, directory, media, env) {
+async function verifyReviewReadiness(page, base, directory, media, env, browser) {
   const { project, item, cases } = await seedReviewReadiness(page, base, media);
   const readiness = '.edit-checklist';
   const exportSelected = '[data-action="export-selected"]';
   const downloads = join(directory, 'readiness-downloads');
   await mkdir(downloads);
-  await page.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
+  const exportUrl = `${project}/export?expected_revision=${item.revision}`;
+  const started = [];
+  browser.socket.addEventListener('message', ({ data }) => {
+    const { method, params } = JSON.parse(data);
+    if (method === 'Browser.downloadWillBegin' && new URL(params.url).pathname === new URL(exportUrl).pathname) started.push(params.url);
+  });
+  await browser.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads, eventsEnabled: true });
   await page.send('Page.reload');
   await page.until(`document.querySelector('.overview-clip[data-id="S07"]')`, '载入完整的交剪检查项目');
   await page.click('[data-action="tab"][data-tab="review"]');
@@ -822,7 +961,8 @@ async function verifyReviewReadiness(page, base, directory, media, env) {
     const error = await page.until(`!document.querySelector('#work-status').textContent
       && document.querySelector('#notifications .error')?.textContent.trim()`, '交剪失败时显示具体文件问题');
     assert.match(error, missingError);
-    assert.deepEqual(await readdir(downloads), [], '缺少选用素材时没有生成 ZIP');
+    assert.deepEqual(started, [], '缺少选用素材时浏览器没有开始下载该项目');
+    assert.deepEqual((await readdir(downloads)).filter((entry) => /\.zip(?:\.crdownload)?$/i.test(entry)), [], '缺少选用素材时没有生成 ZIP');
     assert.equal(await page.evaluate(`document.querySelector(${JSON.stringify(currentShot)}).dataset.id`), 'S07');
   } finally {
     await rename(missingFile, selectedFile);
@@ -830,6 +970,7 @@ async function verifyReviewReadiness(page, base, directory, media, env) {
 
   await page.click(exportSelected);
   const { manifest, extract, list } = await readExport(downloads, env);
+  assert.deepEqual(started, [exportUrl], '恢复选用素材后发出这一修订的下载');
   assert.equal(manifest.revision, item.revision);
   assert.equal(manifest.fps, 24);
   let start = 0;
@@ -1980,7 +2121,13 @@ async function run() {
     assert.equal(saved.assets.length, 8);
     await verifyEmptyPlanning(page, base, codex);
     await verifyPreviewAudioWindow(page, base, media);
-    await verifyReviewReadiness(page, base, directory, media, env);
+    const downloadBrowser = new BrowserPage(browserDebugUrl, signal);
+    try {
+      await retry(() => downloadBrowser.socket.readyState === WebSocket.OPEN, '观察交剪下载事件', signal);
+      await verifyReviewReadiness(page, base, directory, media, env, downloadBrowser);
+    } finally {
+      downloadBrowser.close();
+    }
     await verifySharedBatchReview(page, base, directory, media, env);
     assert.deepEqual(page.exceptions, [], '浏览器运行异常');
   } finally {
@@ -2006,7 +2153,7 @@ for (const [name, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
 try {
   await run();
   signal.throwIfAborted();
-  console.log('项目创建、一键草稿及重试、空总览规划、时间轴及自定义轨、主参考图、并发保存、离开编辑保护、生成批次及共用原片、有声预演及音轨加载、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
+  console.log('项目创建、一键草稿及重试、空总览规划、时间轴及自定义轨、主参考图、并发保存、离开编辑保护、生成批次及共用原片、有声预演及音轨加载、画面框选及视频审查、剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
 } catch (error) {
   console.error(signal.aborted ? signal.reason.message : error);
   process.exitCode ||= 1;

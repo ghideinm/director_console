@@ -7,7 +7,7 @@ import { bindOverviewMarkers, overviewView, zoomOverview } from './modules/overv
 import { showOverviewPosition } from './modules/overview-position.js';
 import { audioPanel, Preview, previewView } from './modules/preview.js';
 import { assetById, projectUrl, reviewedTake, sceneGroups, timedShots } from './modules/project.js';
-import type { Asset, AssetKind, Change, CustomTrackEntry, Draft, Entity, Project, ProjectSummary, Scene, Shot, Tab, Take, TakeStatus } from './modules/project.js';
+import type { Asset, AssetKind, Change, CustomTrackEntry, Draft, Entity, Project, ProjectSummary, ReviewRegion, Scene, Shot, Tab, Take, TakeStatus } from './modules/project.js';
 import { openImagePreview, openReferencePreview, referencesPanel } from './modules/references.js';
 import { currentVideo, restoreVideo, reviewComment, reviewPanel, reviewView, seekVideo, videoPosition } from './modules/review.js';
 import { timelinePanel } from './modules/timeline-panel.js';
@@ -41,6 +41,7 @@ let timelineTarget: TimelineTarget | null = null;
 let timelineTrigger: HTMLButtonElement | undefined;
 let releaseTimelinePreview: (() => void) | undefined;
 let releaseOverviewMarkers: (() => void) | undefined;
+let releaseReviewRegion: (() => void) | undefined;
 let timelineReturn: { shotId: string | null; takeId: string | null; zoom: number; scroll: number } | null = null;
 let busy = false;
 let notificationTimeout = 0;
@@ -252,6 +253,7 @@ function saveChange(change: Change, message = '已保存', focus?: ChangeFocus, 
     if (focus?.batchId !== undefined) selectedBatchId = focus.batchId;
     if (focus?.timeline) timelineTarget = focus.timeline;
     setProject(updated);
+    if (pending.type === 'add_comment' && pending.region) seekVideo(pending.at_ms, pending.region);
     notify(message);
   };
   return submitEdit({
@@ -482,6 +484,8 @@ function render(): void {
   releaseTimelinePreview = undefined;
   releaseOverviewMarkers?.();
   releaseOverviewMarkers = undefined;
+  releaseReviewRegion?.();
+  releaseReviewRegion = undefined;
   const detailScroll = app.querySelector('.timeline-panel-body')?.scrollTop ?? 0;
   const formerOverview = app.querySelector<HTMLElement>('.overview');
   if (formerOverview && formerOverview.dataset.project === project?.id) {
@@ -539,7 +543,7 @@ function render(): void {
     app.querySelector('#inspector')!.scrollTop = formerInfoScroll;
   }
   if (tab === 'preview') preview.refresh();
-  restoreVideo(position, notify);
+  releaseReviewRegion = restoreVideo(position, notify);
   drafts.capture(document);
   updateDraftControls();
 }
@@ -835,7 +839,7 @@ function submitEditor(form: HTMLFormElement): void {
     const take = activeTake();
     const shot = activeShot();
     if (!shot || !take) return;
-    void save(reviewComment(shot, take, get('text')), '意见已记录');
+    void save(reviewComment(shot, take, get('text'), form), '意见已记录');
     return;
   }
   if (kind === 'move-audio' && id) {
@@ -1077,7 +1081,11 @@ document.addEventListener('click', (event) => {
       break;
     case 'take-status': if (shot && take) void saveChange({ type: 'set_take_status', shot_id: shot.id, take_id: take.id, status: button.dataset.status as TakeStatus }); break;
     case 'select-take': if (shot && take) void saveChange({ type: 'select_take', shot_id: shot.id, take_id: take.id }, '已选用此版本'); break;
-    case 'seek-video': seekVideo(Number(button.dataset.ms)); break;
+    case 'seek-video': {
+      const data = button.dataset.reviewRegion;
+      seekVideo(Number(button.dataset.ms), data ? JSON.parse(data) as ReviewRegion : undefined);
+      break;
+    }
   }
 });
 

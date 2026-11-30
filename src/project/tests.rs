@@ -314,6 +314,7 @@ fn review_versions_and_comments_survive_draft_edit_and_reopen() {
             take_id: first_id,
             at_ms: 2_250,
             text: "请保留开灯时的停顿".into(),
+            region: None,
         },
     );
     project = apply(
@@ -390,6 +391,85 @@ fn attach_video(id: &str, attach: Attach) -> Change {
 }
 
 #[test]
+fn review_rectangles_persist_and_invalid_regions_do_not_write() {
+    let directory = TestDirectory::default();
+    let store = directory.store();
+    let initial = project(&store);
+    let mut current = apply(
+        &store,
+        &initial,
+        attach_video(
+            "preview",
+            Attach::Take {
+                shot_id: "S01".into(),
+            },
+        ),
+    );
+    let take_id = current.draft.shots[0].takes[0].id.clone();
+    let legacy = serde_json::from_value(serde_json::json!({
+        "type": "add_comment",
+        "shot_id": "S01",
+        "take_id": take_id,
+        "at_ms": 0,
+        "text": "镜头备注"
+    }))
+    .unwrap();
+    current = apply(&store, &current, legacy);
+    let valid = ReviewRegion {
+        left: 0,
+        top: 2_000,
+        right: 10_000,
+        bottom: 10_000,
+    };
+    let comment = |region| Change::AddComment {
+        shot_id: "S01".into(),
+        take_id: take_id.clone(),
+        at_ms: 2_300,
+        text: "检查这块画面".into(),
+        region: Some(region),
+    };
+    for (region, reason) in [
+        (
+            ReviewRegion {
+                right: 10_001,
+                ..valid
+            },
+            "超出画面",
+        ),
+        (ReviewRegion { right: 0, ..valid }, "宽度和高度"),
+        (
+            ReviewRegion {
+                bottom: 1_999,
+                ..valid
+            },
+            "宽度和高度",
+        ),
+    ] {
+        assert!(matches!(
+            store.apply(&current.id, current.revision, comment(region)),
+            Err(StoreError::Invalid(message)) if message.contains(reason)
+        ));
+    }
+    let unchanged = store.load(&current.id).unwrap();
+    assert_eq!(unchanged.revision, current.revision);
+    assert_eq!(unchanged.draft.shots[0].takes[0].comments.len(), 1);
+
+    apply(&store, &current, comment(valid));
+    let reopened = directory.store().load(&current.id).unwrap();
+    let comments = &reopened.draft.shots[0].takes[0].comments;
+    assert_eq!(comments.len(), 2);
+    assert_eq!(comments[1].at_ms, 2_300);
+    assert_eq!(comments[1].region, Some(valid));
+    assert!(comments[0].region.is_none());
+    assert!(
+        serde_json::to_value(&comments[0])
+            .unwrap()
+            .get("region")
+            .is_none()
+    );
+}
+
+#[test]
 fn shared_video_creates_pending_takes_with_immutable_ranges_and_relative_notes() {
     let directory = TestDirectory::default();
     let store = directory.store();
@@ -446,6 +526,7 @@ fn shared_video_creates_pending_takes_with_immutable_ranges_and_relative_notes()
         take_id: first_id.clone(),
         at_ms,
         text: "注意这段".into(),
+        region: None,
     };
     assert!(matches!(
         store.apply(&current.id, current.revision, comment(1000)),

@@ -292,6 +292,31 @@ pub struct Comment {
     pub id: String,
     pub at_ms: u64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<ReviewRegion>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ReviewRegion {
+    pub left: u16,
+    pub top: u16,
+    pub right: u16,
+    pub bottom: u16,
+}
+
+impl ReviewRegion {
+    fn validate(&self) -> Result<()> {
+        if [self.left, self.top, self.right, self.bottom]
+            .into_iter()
+            .any(|edge| edge > 10_000)
+        {
+            return Err(invalid("批注框选区域超出画面范围"));
+        }
+        if self.left >= self.right || self.top >= self.bottom {
+            return Err(invalid("批注框选区域的宽度和高度必须大于零"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -379,6 +404,8 @@ pub enum Change {
         take_id: String,
         at_ms: u64,
         text: String,
+        #[serde(default)]
+        region: Option<ReviewRegion>,
     },
 }
 
@@ -688,7 +715,8 @@ impl Project {
                 take_id,
                 at_ms,
                 text,
-            } => self.add_comment(&shot_id, &take_id, at_ms, text)?,
+                region,
+            } => self.add_comment(&shot_id, &take_id, at_ms, text, region)?,
         }
         Ok(())
     }
@@ -1015,8 +1043,12 @@ impl Project {
         take_id: &str,
         at_ms: u64,
         text: String,
+        region: Option<ReviewRegion>,
     ) -> Result<()> {
         nonempty(&text, "审查意见")?;
+        if let Some(region) = region {
+            region.validate()?;
+        }
         let shot = self
             .draft
             .shots
@@ -1041,6 +1073,7 @@ impl Project {
                 id: Uuid::new_v4().to_string(),
                 at_ms,
                 text: text.trim().to_owned(),
+                region,
             });
         Ok(())
     }

@@ -382,6 +382,15 @@ small { font-size: 12px; }
 }
 .stage :is(img, video) { display: block; width: 100%; height: 100%; object-fit: contain; max-width: 100%; position: absolute; inset: 0; }
 .stage video[data-source-hidden] { visibility: hidden; }
+.review-region-surface { position: absolute; pointer-events: none; z-index: 2; }
+.review-region-surface[data-drawing] { pointer-events: auto; cursor: crosshair; touch-action: none; user-select: none; }
+.review-region-box {
+  position: absolute;
+  pointer-events: none;
+  border: 2px solid var(--accent);
+  background: #f0c78120;
+  box-shadow: 0 0 0 1px #12151abb;
+}
 .review-range-controls {
   position: absolute;
   inset: auto 4px 4px;
