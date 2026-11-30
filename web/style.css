@@ -373,6 +373,19 @@ small { font-size: 12px; }
   border-radius: var(--radius);
 }
 .stage :is(img, video) { display: block; width: 100%; height: 100%; object-fit: contain; max-width: 100%; position: absolute; inset: 0; }
+.stage video[data-source-hidden] { visibility: hidden; }
+.review-range-controls {
+  position: absolute;
+  inset: auto 4px 4px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: #12151ae8;
+}
+.review-range-controls input { flex: 1; min-width: 28px; accent-color: var(--accent); }
+.review-range-controls .meta { white-space: nowrap; }
 .stage-placeholder { display: grid; gap: 8px; color: var(--secondary); text-align: center; padding: 24px; justify-items: center; }
 .stage-placeholder strong { color: var(--text); font-size: 15px; }
 .stage-icon { width: 46px; height: 36px; border: 1px solid #5a626d; border-radius: 5px; position: relative; }

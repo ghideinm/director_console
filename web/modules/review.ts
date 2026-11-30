@@ -1,9 +1,19 @@
-import { assetById, latestTake, mediaUrl, referenceImage, selectedTake } from './project.js';
+import { assetById, latestTake, mediaUrl, referenceImage, selectedTake, takeDurationMs } from './project.js';
 import type { Asset, Change, Project, Shot, Take } from './project.js';
 import { escapeHtml, noShots, stagePlaceholder, statusClass, statuses, takeCode, timecode, videoTiming } from './view.js';
 
 export function videoPlayer(item: Project, shot: Shot, take: Take, asset: Asset, art?: Asset, id = 'review-video'): string {
-  return `<video id="${escapeHtml(id)}" controls preload="metadata" playsinline data-asset="${escapeHtml(asset.id)}" src="${escapeHtml(mediaUrl(item, asset.id))}" ${art ? `poster="${escapeHtml(mediaUrl(item, art.id))}"` : ''} aria-label="${escapeHtml(shot.title)} ${takeCode(take)}"></video>`;
+  const range = take.source_range;
+  const behavior = range ? `preload="auto" data-range-start-ms="${range.start_ms}" data-range-end-ms="${range.end_ms}" data-source-hidden`
+    : 'controls preload="metadata"';
+  const video = `<video id="${escapeHtml(id)}" ${behavior} playsinline data-asset="${escapeHtml(asset.id)}" data-take-id="${escapeHtml(take.id)}" src="${escapeHtml(mediaUrl(item, asset.id))}" ${art ? `poster="${escapeHtml(mediaUrl(item, art.id))}"` : ''} aria-label="${escapeHtml(shot.title)} ${takeCode(take)}"></video>`;
+  if (!range) return video;
+  const duration = range.end_ms - range.start_ms;
+  return `${video}<div class="review-range-controls" role="group" aria-label="片段播放">
+    <button type="button" class="button button-small" data-range-play>播放</button>
+    <input type="range" data-range-seek min="0" max="${duration - 1}" value="0" step="1" aria-label="片段内播放位置">
+    <span class="meta"><output data-range-clock>00:00.000</output> / ${timecode(duration, true)}</span>
+  </div>`;
 }
 
 export function reviewVersionInfo(shot: Shot, take?: Take): string {
@@ -17,6 +27,7 @@ export function reviewVersionInfo(shot: Shot, take?: Take): string {
     <span class="pill status-${statusClass(take.status)}">正在看 ${takeCode(take)} · ${statuses[take.status]}${roles.length ? ` · ${roles.join(' · ')}` : ''}</span>
     ${selectedElsewhere ? `<span class="meta">选用 ${takeCode(selected)}${latest?.id === selected.id ? ' · 最新' : ''}</span>` : ''}
     ${latestElsewhere && latest.id !== selected?.id ? `<span class="meta">最新 ${takeCode(latest)} · ${statuses[latest.status]}</span>` : ''}
+    ${take.source_range ? `<span class="meta">原片 ${escapeHtml(take.source_range.batch_id)} · 源帧 ${take.source_range.from_frame}–${take.source_range.to_frame - 1}</span>` : ''}
   </div>`;
 }
 
@@ -24,7 +35,7 @@ export function reviewView(item: Project, shot: Shot | undefined, take: Take | u
   if (!shot) return noShots('先创建分镜，再把视频导入对应镜头。');
   const asset = take ? assetById(item, take.asset_id) : undefined;
   const art = referenceImage(item, shot);
-  const timing = asset ? videoTiming(shot, item.fps, asset.duration_ms) : undefined;
+  const timing = take && asset ? videoTiming(shot, item.fps, takeDurationMs(take, asset)) : undefined;
   return `<div class="panel-heading editor-bar"><div class="heading-detail"><span class="shot-code">${escapeHtml(shot.id)}</span><h1 id="review-shot-title" tabindex="-1">${escapeHtml(shot.title)}</h1>${reviewVersionInfo(shot, take)}</div>
     <button type="button" class="button ${asset ? '' : 'button-primary'}" data-action="upload" data-kind="video">导入视频版本</button></div>
     <div class="stage">${take && asset
@@ -57,34 +68,153 @@ export function currentVideo(): HTMLVideoElement | null {
   return document.querySelector('video#timeline-review-video') ?? document.querySelector('#review-video');
 }
 
-export function videoPosition(): { asset: string | undefined; time: number } {
+export function videoPosition(): { take: string | undefined; time: number } {
   const video = currentVideo();
-  return { asset: video?.dataset.asset, time: video?.currentTime ?? 0 };
+  return { take: video?.dataset.takeId, time: video?.currentTime ?? 0 };
+}
+
+function reviewOffsetMs(video: HTMLVideoElement): number {
+  const start = Number(video.dataset.rangeStartMs ?? 0);
+  const end = video.dataset.rangeEndMs === undefined ? Infinity : Number(video.dataset.rangeEndMs) - start - 1;
+  // Browser seeks can quantize a millisecond boundary down by one microsecond.
+  return Math.max(0, Math.min(end, Math.floor(video.currentTime * 1000 - start + 0.0011)));
+}
+
+function reportClock(video: HTMLVideoElement): number {
+  const offset = reviewOffsetMs(video);
+  const output = video === currentVideo() ? document.querySelector<HTMLOutputElement>('#review-clock') : null;
+  if (output) output.value = timecode(offset, true);
+  return offset;
+}
+
+function bindRange(video: HTMLVideoElement, remembered: number | undefined, notify: (message: string, error: boolean) => void): void {
+  const startMs = Number(video.dataset.rangeStartMs);
+  const endMs = Number(video.dataset.rangeEndMs);
+  const start = startMs / 1000;
+  const end = endMs / 1000;
+  const last = (endMs - 1) / 1000;
+  const controls = video.parentElement!.querySelector('.review-range-controls')!;
+  const play = controls.querySelector<HTMLButtonElement>('[data-range-play]')!;
+  const seek = controls.querySelector<HTMLInputElement>('[data-range-seek]')!;
+  const clock = controls.querySelector<HTMLOutputElement>('[data-range-clock]')!;
+  let wanted: number | undefined = Math.min(last, Math.max(start, remembered ?? start));
+  let attemptedDuration: number | undefined;
+  let animation = 0;
+  let presented = 0;
+
+  function redraw() {
+    if (!video.isConnected) return;
+    const at = reportClock(video);
+    clock.value = timecode(at, true);
+    seek.value = String(at);
+    play.textContent = video.paused ? '播放' : '暂停';
+    video.toggleAttribute('data-source-hidden', video.seeking || video.currentTime < start - 0.0005 || video.currentTime >= end);
+  }
+
+  function settle() {
+    if (!video.isConnected || video.readyState < HTMLMediaElement.HAVE_METADATA || video.seeking) return;
+    if (wanted !== undefined) {
+      if (Math.abs(video.currentTime - wanted) < 0.0005) wanted = undefined;
+      else if (attemptedDuration !== video.duration) {
+        attemptedDuration = video.duration;
+        video.currentTime = wanted;
+      }
+    }
+    redraw();
+  }
+
+  function setPosition(seconds: number) {
+    wanted = Math.max(start, Math.min(last, seconds));
+    attemptedDuration = undefined;
+    settle();
+  }
+
+  function enforceEnd(seconds = video.currentTime) {
+    if (seconds >= last && !video.paused) {
+      video.pause();
+      setPosition(last);
+    }
+  }
+
+  function tick() {
+    if (!video.isConnected) return;
+    enforceEnd();
+    redraw();
+    if (!video.paused) animation = requestAnimationFrame(tick);
+  }
+
+  function checkFrame(_: number, frame: VideoFrameCallbackMetadata) {
+    if (!video.isConnected || video.paused) return;
+    enforceEnd(frame.mediaTime);
+    if (!video.paused) presented = video.requestVideoFrameCallback(checkFrame);
+  }
+
+  play.addEventListener('click', () => {
+    if (!video.paused) video.pause();
+    else {
+      if (video.ended || video.currentTime >= last) setPosition(start);
+      void video.play().catch(() => {
+        if (video.isConnected) notify('无法播放这个原片片段。', true);
+      });
+    }
+  });
+  seek.addEventListener('input', () => {
+    video.pause();
+    setPosition((startMs + seek.valueAsNumber) / 1000);
+  });
+  video.addEventListener('play', () => {
+    if (video.currentTime >= last || video.currentTime < start - 0.0005) setPosition(start);
+    cancelAnimationFrame(animation);
+    animation = requestAnimationFrame(tick);
+    if (typeof video.requestVideoFrameCallback === 'function') {
+      presented = video.requestVideoFrameCallback(checkFrame);
+    }
+  });
+  video.addEventListener('pause', () => {
+    cancelAnimationFrame(animation);
+    if (presented) video.cancelVideoFrameCallback(presented);
+    redraw();
+  });
+  video.addEventListener('seeking', () => {
+    if (wanted === undefined && video.currentTime < start - 0.0005) {
+      wanted = start;
+      attemptedDuration = undefined;
+    } else if (wanted === undefined && video.currentTime >= end) {
+      video.pause();
+      wanted = last;
+      attemptedDuration = undefined;
+    }
+    redraw();
+  });
+  for (const event of ['loadedmetadata', 'durationchange', 'seeked']) video.addEventListener(event, settle);
+  video.addEventListener('timeupdate', () => { enforceEnd(); redraw(); });
+  settle();
 }
 
 export function restoreVideo(position: ReturnType<typeof videoPosition>, notify: (message: string, error: boolean) => void): void {
-  const video = currentVideo();
-  if (!video) return;
-  if (position.asset === video.dataset.asset && position.time > 0) video.currentTime = position.time;
-  video.addEventListener('timeupdate', () => {
-    if (!video.isConnected) return;
-    const output = document.querySelector<HTMLOutputElement>('#review-clock');
-    if (output) output.value = timecode(video.currentTime * 1000, true);
-  });
-  video.addEventListener('error', () => {
-    if (video.isConnected) notify('浏览器无法播放这个视频。请试试 H.264 编码的 MP4。', true);
-  });
+  const active = currentVideo();
+  for (const video of document.querySelectorAll<HTMLVideoElement>('video#review-video, video#timeline-review-video')) {
+    const remembered = active === video && position.take === video.dataset.takeId ? position.time : undefined;
+    if (video.dataset.rangeStartMs !== undefined) bindRange(video, remembered, notify);
+    else {
+      if (remembered) video.currentTime = remembered;
+      video.addEventListener('timeupdate', () => { if (video.isConnected) reportClock(video); });
+    }
+    video.addEventListener('error', () => {
+      if (video === currentVideo()) notify('浏览器无法播放这个视频。请试试 H.264 编码的 MP4。', true);
+    });
+  }
 }
 
 export function seekVideo(milliseconds: number): void {
   const video = currentVideo();
   if (!video) return;
   video.pause();
-  video.currentTime = milliseconds / 1000;
+  video.currentTime = (milliseconds + Number(video.dataset.rangeStartMs ?? 0)) / 1000;
 }
 
 export function reviewComment(shot: Shot, take: Take, text: string): Change {
   const video = currentVideo();
   video?.pause();
-  return { type: 'add_comment', shot_id: shot.id, take_id: take.id, at_ms: Math.floor((video?.currentTime ?? 0) * 1000), text };
+  return { type: 'add_comment', shot_id: shot.id, take_id: take.id, at_ms: video ? reviewOffsetMs(video) : 0, text };
 }

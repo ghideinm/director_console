@@ -274,6 +274,7 @@ async fn upload(
     let mut offset = None;
     let mut custom_track_id = None;
     let mut custom_entry = None;
+    let mut generation_batch_id = None;
     while let Some(mut field) = multipart
         .next_field()
         .await
@@ -332,6 +333,14 @@ async fn upload(
                         .map_err(|e| ApiError::invalid(e.body_text()))?,
                 );
             }
+            Some("generation_batch_id") if generation_batch_id.is_none() => {
+                generation_batch_id = Some(
+                    field
+                        .text()
+                        .await
+                        .map_err(|e| ApiError::invalid(e.body_text()))?,
+                );
+            }
             Some("offset_frames") if offset.is_none() => {
                 offset = Some(parse_field(
                     &field
@@ -365,6 +374,15 @@ async fn upload(
     let filename = filename.ok_or_else(|| ApiError::invalid("请选择素材文件"))?;
     let expected_revision = revision.ok_or_else(|| ApiError::invalid("缺少项目版本"))?;
     let kind: AssetKind = kind.ok_or_else(|| ApiError::invalid("缺少素材类型"))?;
+    if generation_batch_id.is_some()
+        && (kind != AssetKind::Video
+            || shot_id.is_some()
+            || offset.is_some()
+            || custom_track_id.is_some()
+            || custom_entry.is_some())
+    {
+        return Err(ApiError::invalid("共用原片批次只能单独导入视频"));
+    }
     let custom_track_entry = match (custom_track_id, custom_entry) {
         (None, None) => None,
         (Some(track_id), Some(entry)) if shot_id.is_none() && offset.is_none() => {
@@ -383,6 +401,7 @@ async fn upload(
                 shot_id,
                 offset_frames: offset.unwrap_or(0),
                 custom_track_entry,
+                generation_batch_id,
             },
         )?;
         Ok((StatusCode::CREATED, Json(result)))

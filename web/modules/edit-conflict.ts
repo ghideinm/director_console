@@ -67,6 +67,11 @@ export function unchangedShot(base: Project, latest: Project, shotId: string): b
   return base.id === latest.id && !!before && equal(authoredShot(before), authoredShot(findShot(latest, shotId)));
 }
 
+export function unchangedBatch(base: Project, latest: Project, batchId: string): boolean {
+  const before = base.generation_batches.find((batch) => batch.id === batchId);
+  return base.id === latest.id && !!before && equal(before, latest.generation_batches.find((batch) => batch.id === batchId));
+}
+
 function mergeShot(base: Shot | undefined, local: Shot | undefined, latest: Shot | undefined): Shot | null | undefined {
   if (!base || !local || !latest) return mergeRecord(base, local, latest);
   const authored = mergeRecord(authoredShot(base), authoredShot(local), authoredShot(latest));

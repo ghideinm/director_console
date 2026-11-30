@@ -349,6 +349,203 @@ fn review_versions_and_comments_survive_draft_edit_and_reopen() {
     assert!(shot.takes[1].comments.is_empty());
 }
 
+fn shared_clip_batch() -> GenerationBatch {
+    serde_json::from_value(serde_json::json!({
+        "id": "batch",
+        "title": "共用视频",
+        "mode": "shared_clip",
+        "segments": [
+            {"shot_id": "S01", "from_frame": 24, "to_frame": 48},
+            {"shot_id": "S02", "from_frame": 60, "to_frame": 120}
+        ]
+    }))
+    .unwrap()
+}
+
+fn shared_clip_ranges() -> Vec<SourceRange> {
+    [(24, 48, 1000, 2000), (60, 120, 2500, 5000)]
+        .into_iter()
+        .map(|(from_frame, to_frame, start_ms, end_ms)| SourceRange {
+            batch_id: "batch".into(),
+            from_frame,
+            to_frame,
+            start_ms,
+            end_ms,
+        })
+        .collect()
+}
+
+fn attach_video(id: &str, attach: Attach) -> Change {
+    Change::AddAsset {
+        asset: Asset {
+            id: id.into(),
+            kind: AssetKind::Video,
+            name: format!("{id}.mp4"),
+            filename: format!("{id}.mp4"),
+            content_type: "video/mp4".into(),
+            duration_ms: Some(5000),
+        },
+        attach: Some(attach),
+    }
+}
+
+#[test]
+fn shared_video_creates_pending_takes_with_immutable_ranges_and_relative_notes() {
+    let directory = TestDirectory::default();
+    let store = directory.store();
+    let mut current = project(&store);
+    current = apply(
+        &store,
+        &current,
+        Change::SetGenerationBatches {
+            batches: vec![shared_clip_batch()],
+        },
+    );
+    current = apply(
+        &store,
+        &current,
+        attach_video(
+            "ordinary",
+            Attach::Take {
+                shot_id: "S01".into(),
+            },
+        ),
+    );
+    current = apply(
+        &store,
+        &current,
+        attach_video(
+            "source",
+            Attach::SharedClip {
+                batch_id: "batch".into(),
+                ranges: shared_clip_ranges(),
+            },
+        ),
+    );
+    let ordinary = &current.draft.shots[0].takes[0];
+    assert!(ordinary.source_range.is_none());
+    assert_eq!(ordinary.duration_ms(&current.assets[0]), Some(5000));
+    let mut old_take = serde_json::to_value(ordinary).unwrap();
+    old_take.as_object_mut().unwrap().remove("source_range");
+    let old_take: Take = serde_json::from_value(old_take).unwrap();
+    assert_eq!(old_take.duration_ms(&current.assets[0]), Some(5000));
+    let first = &current.draft.shots[0].takes[1];
+    let second = &current.draft.shots[1].takes[0];
+    assert_eq!((first.version, second.version), (2, 1));
+    assert_eq!(first.status, TakeStatus::Pending);
+    assert_eq!(second.status, TakeStatus::Pending);
+    assert_eq!(first.asset_id, "source");
+    assert_eq!(second.asset_id, "source");
+    assert_eq!(current.assets.len(), 2);
+    assert_eq!(first.duration_ms(&current.assets[1]), Some(1000));
+    assert_eq!(second.duration_ms(&current.assets[1]), Some(2500));
+
+    let first_id = first.id.clone();
+    let comment = |at_ms| Change::AddComment {
+        shot_id: "S01".into(),
+        take_id: first_id.clone(),
+        at_ms,
+        text: "注意这段".into(),
+    };
+    assert!(matches!(
+        store.apply(&current.id, current.revision, comment(1000)),
+        Err(StoreError::Invalid(message)) if message.contains("共用视频片段")
+    ));
+    current = apply(&store, &current, comment(999));
+    let mut edited = shared_clip_batch();
+    edited.segments[0].from_frame = 0;
+    current = apply(
+        &store,
+        &current,
+        Change::SetGenerationBatches {
+            batches: vec![edited],
+        },
+    );
+    let mut draft = current.draft.clone();
+    draft.shots.swap(0, 1);
+    current = apply(&store, &current, Change::EditDraft { draft });
+    apply(
+        &store,
+        &current,
+        Change::SetGenerationBatches { batches: vec![] },
+    );
+    let reopened = directory.store().load(&current.id).unwrap();
+    let take = &reopened.draft.shots[1].takes[1];
+    let range = take.source_range.as_ref().unwrap();
+    assert_eq!(
+        (
+            range.batch_id.as_str(),
+            range.from_frame,
+            range.to_frame,
+            range.start_ms,
+            range.end_ms
+        ),
+        ("batch", 24, 48, 1000, 2000)
+    );
+    assert_eq!(take.comments[0].at_ms, 999);
+    assert!(reopened.draft.shots[0].takes[0].comments.is_empty());
+}
+
+#[test]
+fn invalid_shared_clip_never_registers_asset_or_partial_takes() {
+    let directory = TestDirectory::default();
+    let store = directory.store();
+    let initial = project(&store);
+    let mut chain = shared_clip_batch();
+    chain.id = "chain".into();
+    chain.mode = GenerationMode::FrameChain;
+    let current = apply(
+        &store,
+        &initial,
+        Change::SetGenerationBatches {
+            batches: vec![shared_clip_batch(), chain],
+        },
+    );
+    let mut overlap = shared_clip_ranges();
+    overlap[1].start_ms = 1999;
+    let mut out_of_bounds = shared_clip_ranges();
+    out_of_bounds[1].end_ms = 5001;
+    let mut mismatched = shared_clip_ranges();
+    mismatched[1].from_frame = 61;
+    let mut wrong_batch = shared_clip_ranges();
+    wrong_batch[1].batch_id = "other".into();
+
+    for (batch, ranges) in [
+        ("missing", shared_clip_ranges()),
+        ("chain", shared_clip_ranges()),
+        ("batch", vec![]),
+        ("batch", overlap),
+        ("batch", out_of_bounds),
+        ("batch", mismatched),
+        ("batch", wrong_batch),
+    ] {
+        assert!(matches!(
+            store.apply(
+                &current.id,
+                current.revision,
+                attach_video(
+                    "rejected",
+                    Attach::SharedClip {
+                        batch_id: batch.into(),
+                        ranges
+                    }
+                )
+            ),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+    let reopened = store.load(&current.id).unwrap();
+    assert_eq!(reopened.revision, current.revision);
+    assert!(reopened.assets.is_empty());
+    assert!(
+        reopened
+            .draft
+            .shots
+            .iter()
+            .all(|shot| shot.takes.is_empty())
+    );
+}
+
 #[test]
 fn old_projects_default_to_no_generation_batches_or_custom_tracks() {
     let directory = TestDirectory::default();

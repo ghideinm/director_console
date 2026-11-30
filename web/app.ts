@@ -1,5 +1,5 @@
 import { bindCustomTrackEditor } from './modules/custom-tracks.js';
-import { canRetryMarkerImage, rebaseChange, unchangedShot } from './modules/edit-conflict.js';
+import { canRetryMarkerImage, rebaseChange, unchangedBatch, unchangedShot } from './modules/edit-conflict.js';
 import { EditorDrafts } from './modules/editor-drafts.js';
 import { checkSelectedExport, downloadSelectedExport, exportChecklist, planExport } from './modules/export.js';
 import { bindGenerationEditor, generationView, readGenerationBatch } from './modules/generation.js';
@@ -472,6 +472,7 @@ function inspectorBody(): string {
 
 function render(): void {
   const position = videoPosition();
+  for (const video of app.querySelectorAll('video')) video.pause();
   releaseTimelinePreview?.();
   releaseTimelinePreview = undefined;
   releaseOverviewMarkers?.();
@@ -560,9 +561,15 @@ function generateDraft(): Promise<void> {
   });
 }
 
-function chooseFile(kind: AssetKind): void {
+function chooseFile(kind: AssetKind, batchId?: string): void {
   const item = project!;
-  const shot = activeShot()!;
+  const batch = batchId && item.generation_batches.find((entry) => entry.id === batchId);
+  const shot = activeShot();
+  if (batchId ? !batch || batch.mode !== 'shared_clip' || kind !== 'video' : !shot) return;
+  if (batch && drafts.hasChanges(app)) {
+    notify('请先保存批次区间，再导入共用原片。', true);
+    return;
+  }
   const audioOffset = document.querySelector<HTMLInputElement>('#audio-offset');
   if (kind === 'audio' && audioOffset && !audioOffset.reportValidity()) return;
   const offset = Math.round((audioOffset?.valueAsNumber || 0) * item.fps);
@@ -581,22 +588,23 @@ function chooseFile(kind: AssetKind): void {
       data.append('kind', kind);
       data.append('file', file);
       data.append('expected_revision', String(revision));
-      data.append('shot_id', shot.id);
+      if (batch) data.append('generation_batch_id', batch.id);
+      else data.append('shot_id', shot!.id);
       if (kind === 'audio') data.append('offset_frames', String(offset));
       const { project: updated, asset } = await request<{ project: Project; asset: Asset }>(`${projectUrl(item.id)}/assets`, 'POST', data);
-      if (kind === 'video') selectedTakeId = updated.draft.shots.find((entry) => entry.id === shot.id)?.takes.find((take) => take.asset_id === asset.id)?.id ?? null;
-      if (tab === 'overview' && timelineTarget) {
+      if (!batch && kind === 'video') selectedTakeId = updated.draft.shots.find((entry) => entry.id === shot!.id)?.takes.find((take) => take.asset_id === asset.id)?.id ?? null;
+      if (!batch && shot && tab === 'overview' && timelineTarget) {
         if (kind === 'audio') {
           const cue = updated.audio.find((entry) => entry.asset_id === asset.id);
           timelineTarget = { kind: 'audio', id: cue?.id, shotId: shot.id };
         } else timelineTarget = { kind: kind === 'image' ? 'reference' : 'review', id: shot.id, entryId: kind === 'image' ? asset.id : selectedTakeId ?? undefined };
       }
       setProject(updated);
-      notify(kind === 'video' ? '视频已导入为新版本' : '素材已关联到镜头');
+      notify(batch ? `共用原片已导入，${batch.segments.length} 镜可审查` : kind === 'video' ? '视频已导入为新版本' : '素材已关联到镜头');
     };
     void submitEdit({
-      base: item, label: '正在导入素材…',
-      rebase: (latest) => unchangedShot(item, latest, shot.id) ? send : null,
+      base: item, label: batch ? '正在读取原片帧区间' : '正在导入素材…',
+      rebase: (latest) => (batch ? unchangedBatch(item, latest, batch.id) : unchangedShot(item, latest, shot!.id)) ? send : null,
     }, send);
   }, { once: true });
   input.click();
@@ -858,7 +866,7 @@ function submitEditor(form: HTMLFormElement): void {
   void save({ type: 'edit_draft', draft }, '已保存', focus);
 }
 
-function switchTab(next: Tab, fromTimeline = false): void {
+function switchTab(next: Tab, fromTimeline = false, reviewTarget?: { shotId: string; takeId: string }): void {
   if (tab === next || !confirmLeavingEditors()) return;
   preview.pause();
   if (fromTimeline) {
@@ -878,6 +886,10 @@ function switchTab(next: Tab, fromTimeline = false): void {
     overviewZoom = timelineReturn.zoom;
     overviewScroll = timelineReturn.scroll;
     timelineReturn = null;
+  }
+  if (reviewTarget) {
+    selectedShotId = reviewTarget.shotId;
+    selectedTakeId = reviewTarget.takeId;
   }
   tab = next;
   render();
@@ -981,6 +993,10 @@ document.addEventListener('click', (event) => {
         render();
       }
       break;
+    case 'generation-review':
+      if (id && button.dataset.take) switchTab('review', tab === 'overview', { shotId: id, takeId: button.dataset.take });
+      break;
+    case 'upload-generation-source': if (project && id) chooseFile('video', id); break;
     case 'generation-delete':
       if (id && project) {
         const batches = project.generation_batches.filter((batch) => batch.id !== id);

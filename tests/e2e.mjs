@@ -36,6 +36,7 @@ async function generateMedia(directory, env) {
     firstVideo: join(directory, 'S01-v01.mp4'),
     secondVideo: join(directory, 'S01-v02.mp4'),
     roundedVideo: join(directory, 'S03-v01.mp4'),
+    sharedVideo: join(directory, 'shared-30fps.mp4'),
   };
   const generate = (...args) => exec('ffmpeg', ['-v', 'error', '-nostdin', ...args], {
     env, signal, timeout: 12_000,
@@ -48,6 +49,10 @@ async function generateMedia(directory, env) {
     await generate('-f', 'lavfi', '-i', `color=c=${color}:s=160x90:r=24`, '-frames:v', String(frames),
       '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads', '1', '-movflags', '+faststart', output);
   }
+  await generate('-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=2',
+    '-f', 'lavfi', '-i', 'color=c=green:s=160x90:r=30:d=2',
+    '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0[v]', '-map', '[v]', '-r', '30',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads', '1', '-movflags', '+faststart', paths.sharedVideo);
   return paths;
 }
 
@@ -488,6 +493,7 @@ async function verifyExport(page, project, directory, media, env) {
     [['S01', 0, 36, 2], ['S02', 36, 36, null]]);
   assert.equal(manifest.shots[1].file, null);
   assert.equal(manifest.shots[0].video_duration_ms, 1500);
+  assert.equal('source_range' in manifest.shots[0], false, '普通独立视频保持原交剪格式');
   assert.deepEqual(await extract(manifest.shots[0].file), await readFile(media.secondVideo));
 }
 
@@ -810,6 +816,185 @@ async function verifyGenerationBatch(page, project) {
   assert.deepEqual(unlinked.handoffs, []);
   await closeTimeline(page);
   assert.equal(await page.evaluate(`document.querySelectorAll('.overview-handoff').length`), 0);
+}
+
+async function verifySharedBatchReview(page, base, directory, media, env) {
+  const project = await createProject(page, base, '.app-header [data-action="new-project"]', '同一原片逐镜审查');
+  const change = async (item, change) => json(`${project}/changes`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expected_revision: item.revision, change }),
+  });
+  await change(await json(project), { type: 'set_draft', draft });
+  await page.send('Page.reload');
+  await page.until(`document.querySelectorAll('.overview-clip').length === 2`, '载入共用原片验收项目');
+  const tab = (name) => `[data-action="tab"][data-tab="${name}"]`;
+  await page.click(tab('generation'));
+  await page.click('[data-action="generation-new"]');
+  for (const id of ['S01', 'S02']) {
+    await selectBatchField(page, 'select[name="add_shot"]', id);
+    await page.click('[data-generation-action="add-shot"]');
+  }
+  await selectBatchField(page, 'select[name="mode"]', 'shared_clip');
+  const writeRanges = (ranges) => page.evaluate(`(() => {
+    const form = document.querySelector(${JSON.stringify(batchForm)});
+    form.elements.title.value = '共用 30fps 原片';
+    for (const [id, from, to] of ${JSON.stringify(ranges)}) {
+      const row = form.querySelector('.generation-segment[data-shot-id="' + id + '"]');
+      row.querySelector('[name="from_frame"]').valueAsNumber = from;
+      row.querySelector('[name="to_frame"]').valueAsNumber = to;
+    }
+  })()`);
+  await writeRanges([['S01', 13, 34], ['S02', 63, 93]]);
+  const batch = await saveGenerationBatch(page, project);
+  const before = await json(project);
+  assert.equal(before.fps, 24);
+  const mediaDir = join(directory, 'projects', before.id, 'media');
+  const files = () => readdir(mediaDir).catch((error) => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  const upload = async (path) => {
+    await page.click(`[data-action="upload-generation-source"][data-id="${batch.id}"]`);
+    const { root } = await page.send('DOM.getDocument');
+    const { nodeId } = await page.send('DOM.querySelector', { nodeId: root.nodeId, selector: 'input[type="file"]' });
+    await page.send('DOM.setFileInputFiles', { nodeId, files: [path] });
+  };
+  await upload(media.firstVideo);
+  await page.until(`!document.querySelector('#work-status').textContent
+    && /S02.*帧/.test(document.querySelector('#notifications .error')?.textContent ?? '')`, '源素材过短时指出没有覆盖的 S02 帧区间');
+  assert.deepEqual(await json(project), before, '过短原片未增加素材、审查版本或修订');
+  assert.deepEqual(await files(), [], '过短原片没有留下文件');
+
+  await upload(media.sharedVideo);
+  const received = await retry(async () => {
+    const item = await json(project);
+    return item.revision === before.revision + 1 && item;
+  }, '整批原片与两个待审版本一次保存', signal);
+  await page.until(`!document.querySelector('#work-status').textContent`, '共用原片导入结束');
+  assert.equal(received.assets.length, 1);
+  const [source] = received.assets;
+  assert.equal(source.duration_ms, 4000);
+  assert.deepEqual(await files(), [source.filename]);
+  const ranges = [
+    { batch_id: batch.id, from_frame: 13, to_frame: 34, start_ms: 434, end_ms: 1134 },
+    { batch_id: batch.id, from_frame: 63, to_frame: 93, start_ms: 2100, end_ms: 3100 },
+  ];
+  for (const [index, shot] of received.draft.shots.entries()) {
+    assert.equal(shot.selected_take_id, null);
+    assert.equal(shot.takes.length, 1);
+    assert.deepEqual(shot.takes.map(({ asset_id, version, status, source_range }) => ({ asset_id, version, status, source_range })),
+      [{ asset_id: source.id, version: 1, status: 'pending', source_range: ranges[index] }]);
+  }
+
+  const results = '[data-action="generation-review"]';
+  assert.equal(await page.evaluate(`document.querySelectorAll(${JSON.stringify(results)}).length`), 2);
+  const firstTake = received.draft.shots[0].takes[0];
+  await page.click(`${results}[data-id="S01"][data-take="${firstTake.id}"]`);
+  const video = `document.querySelector('#review-video')`;
+  const position = (seconds, description, selector = '#review-video') => page.until(`(() => {
+    const video = document.querySelector(${JSON.stringify(selector)});
+    return video?.readyState >= 2 && !video.seeking && !video.hasAttribute('data-source-hidden')
+      && Math.abs(video.currentTime - ${seconds}) < 0.002;
+  })()`, description);
+  const seek = (seconds) => page.evaluate(`${video}.currentTime = ${seconds}`);
+  const seekWithin = (milliseconds, selector = '[data-range-seek]') => page.evaluate(`(() => {
+    const slider = document.querySelector(${JSON.stringify(selector)});
+    slider.valueAsNumber = ${milliseconds};
+    slider.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  const color = () => page.evaluate(`(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const context = canvas.getContext('2d');
+    context.drawImage(${video}, 0, 0, 1, 1);
+    const [, green, blue] = context.getImageData(0, 0, 1, 1).data;
+    return green - blue > 50 ? 'green' : blue - green > 50 ? 'blue' : 'unknown';
+  })()`);
+  const choose = async (id) => {
+    await page.click('[data-action="take-status"][data-status="approved"]');
+    await page.click('[data-action="select-take"]');
+    await page.until(`document.querySelector('.shot-item[data-id="${id}"][aria-current="true"]')
+      && document.querySelector('[data-action="select-take"]:disabled')?.textContent === '已选用'`, `选用 ${id} 当前区间`);
+  };
+  await position(0.434, '第一镜从该段入点开始，使用原片 30 fps 帧序');
+  assert.equal(await page.evaluate(`document.querySelector('.shot-item[aria-current="true"]').dataset.id`), 'S01');
+  assert.deepEqual(await page.evaluate(`[${video}.dataset.rangeStartMs, ${video}.dataset.rangeEndMs]`), ['434', '1134']);
+  assert.equal(await color(), 'blue');
+  assert.equal(await page.evaluate(`document.querySelector('#review-clock').value`), '00:00.000');
+  assert.equal(await page.evaluate(`document.querySelector('[data-range-seek]').max`), '699');
+  assert.match(await page.evaluate(`document.querySelector('.review-version-info').textContent`), /源帧 13–33/);
+  assert.match(await page.evaluate(`document.querySelector('.review-media').textContent`), /计划 00:01\.500 · 实际 00:00\.700/);
+  await seek(0.1);
+  await position(0.434, '原生播放器无法跳到该段之前');
+  await seekWithin(566);
+  await position(1.0, '从该段结束前开始播放');
+  await page.click('[data-range-play]');
+  await page.until(`!${video}.seeking && ${video}.paused && Math.abs(${video}.currentTime - 1.134) < 0.04`, '播放到该段出点后自动暂停');
+
+  const segmentNote = '只对应第一镜区间的这一帧。';
+  await seekWithin(250);
+  await position(0.684, '批注时钟定位到片段内 250 毫秒');
+  assert.equal(await page.evaluate(`document.querySelector('#review-clock').value`), '00:00.250', '批注时钟按片段从零计时');
+  await page.evaluate(`(() => {
+    const form = document.querySelector('form[data-form="comment"]');
+    form.elements.text.value = ${JSON.stringify(segmentNote)};
+    form.requestSubmit();
+  })()`);
+  await page.until(`document.querySelector('.note p')?.textContent === ${JSON.stringify(segmentNote)}`, '保存区间内批注');
+  await seek(0.833);
+  await position(0.833, '离开已批注的位置');
+  await page.click('.note-time');
+  await position(0.684, '点击相对时间批注可回到原片对应时间');
+  await choose('S01');
+  await page.click('.shot-item[data-id="S02"]');
+  await position(2.1, '同一原片切到第二镜时跳到自己的入点');
+  assert.deepEqual(await page.evaluate(`[${video}.dataset.rangeStartMs, ${video}.dataset.rangeEndMs]`), ['2100', '3100']);
+  assert.equal(await color(), 'green');
+  assert.equal(await page.evaluate(`document.querySelectorAll('.note').length`), 0);
+  await choose('S02');
+  const approved = await json(project);
+  assert.equal(approved.draft.shots[0].takes[0].comments[0].at_ms, 250);
+
+  await page.click(tab('overview'));
+  const quickVideo = '.overview-detail #review-video';
+  const panelVideo = '#timeline-review-video';
+  await position(2.1, '总览快览从选用片段入点开始', quickVideo);
+  await page.click('.overview-review-button[data-id="S02"]');
+  await position(2.1, '时间轴审查保留同一片段入点', panelVideo);
+  await seekWithin(350, '.timeline-panel [data-range-seek]');
+  await position(2.45, '时间轴审查按片段内时间定位原片', panelVideo);
+  await position(2.1, '时间轴详情定位独立于背后的快览', quickVideo);
+  await closeTimeline(page);
+
+  await page.click(tab('generation'));
+  await page.click(`[data-action="generation-select"][data-id="${batch.id}"]`);
+  await writeRanges([['S01', 0, 15], ['S02', 45, 75]]);
+  const edited = await saveGenerationBatch(page, project);
+  assert.deepEqual(edited.segments.map(({ from_frame, to_frame }) => [from_frame, to_frame]), [[0, 15], [45, 75]]);
+  const current = await json(project);
+  assert.deepEqual(current.draft.shots, approved.draft.shots, '修改批次计划保留已审查版本的原始区间');
+  const reordered = await change(current, { type: 'edit_draft', draft: { ...current.draft, shots: [...current.draft.shots].reverse() } });
+  await page.send('Page.reload');
+  await page.until(`document.querySelector('.overview-clip')?.dataset.id === 'S02'`, '更改最终剪辑镜序');
+  await page.click(tab('review'));
+  await page.click('.shot-item[data-id="S02"]');
+  await position(2.1, '镜序和批次更改后，选用版本仍从原入点播放');
+
+  const downloads = join(directory, 'shared-batch-downloads');
+  await mkdir(downloads);
+  await page.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
+  await page.click('[data-action="export-selected"]');
+  const { manifest, extract, list } = await readExport(downloads, env);
+  assert.equal(manifest.revision, reordered.revision);
+  assert.equal(manifest.fps, 24);
+  assert.deepEqual(manifest.shots.map(({ shot_id, planned_start_frame, selected_version, video_duration_ms, source_range }) =>
+    [shot_id, planned_start_frame, selected_version, video_duration_ms, source_range]),
+  [['S02', 0, 1, 1000, ranges[1]], ['S01', 36, 1, 700, ranges[0]]]);
+  const [first, second] = manifest.shots;
+  assert.match(first.file, /^sources\/.+\.mp4$/);
+  assert.equal(first.file, second.file);
+  assert.deepEqual(await list(), [first.file, 'edit-list.json']);
+  assert.deepEqual(await extract(first.file), await readFile(media.sharedVideo));
 }
 
 async function saveTimelineForm(page, url, kind, values = {}) {
@@ -1664,6 +1849,7 @@ async function run() {
     await verifyEmptyPlanning(page, base);
     await verifyPreviewAudioWindow(page, base, media);
     await verifyReviewReadiness(page, base, directory, media, env);
+    await verifySharedBatchReview(page, base, directory, media, env);
     assert.deepEqual(page.exceptions, [], '浏览器运行异常');
   } finally {
     try {
@@ -1688,7 +1874,7 @@ for (const [name, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
 try {
   await run();
   signal.throwIfAborted();
-  console.log('项目创建、空总览规划、时间轴及自定义轨、主参考图、并发保存、离开编辑保护、生成批次与接力、有声预演及音轨加载、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
+  console.log('项目创建、空总览规划、时间轴及自定义轨、主参考图、并发保存、离开编辑保护、生成批次及共用原片、有声预演及音轨加载、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
 } catch (error) {
   console.error(signal.aborted ? signal.reason.message : error);
   process.exitCode ||= 1;

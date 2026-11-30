@@ -1,6 +1,6 @@
 import { assetById, referenceImages } from './project.js';
 import type { GenerationBatch, GenerationHandoff, GenerationMode, GenerationSegment, Project, Shot } from './project.js';
-import { escapeHtml } from './view.js';
+import { escapeHtml, statuses, takeCode } from './view.js';
 
 type SegmentFields = Omit<GenerationSegment, 'from_frame' | 'to_frame'> & { from_frame: string; to_frame: string };
 type HandoffFields = GenerationHandoff & { enabled: boolean };
@@ -64,6 +64,20 @@ function handoffRows(project: Project, segments: SegmentFields[], remembered: Ma
   }).join('');
 }
 
+function sharedSourceSection(project: Project, batch: GenerationBatch): string {
+  const results = batch.segments.flatMap(({ shot_id }) => {
+    const shot = project.draft.shots.find((item) => item.id === shot_id);
+    const take = shot && [...shot.takes].reverse().find((entry) => entry.source_range?.batch_id === batch.id);
+    if (!take) return [];
+    const shotId = escapeHtml(shot_id);
+    return `<button type="button" class="button button-small" data-action="generation-review" data-id="${shotId}" data-take="${escapeHtml(take.id)}">${shotId} · ${takeCode(take)} · ${statuses[take.status]}</button>`;
+  });
+  return `<section class="generation-section generation-source"><div class="panel-heading"><h3>共用原片</h3>
+    <button type="button" class="button button-small" data-action="upload-generation-source" data-id="${escapeHtml(batch.id)}">导入共用原片</button></div>
+    <p class="description">按已保存的源区间为批次的 ${batch.segments.length} 镜各建立一版待审视频。</p>
+    ${results.length ? `<div class="actions" aria-label="逐镜审查原片结果">${results.join('')}</div>` : ''}</section>`;
+}
+
 export function generationForm(project: Project, batch: GenerationBatch | undefined): string {
   const id = escapeHtml(batch?.id ?? '');
   const mode = batch?.mode ?? 'shared_clip';
@@ -87,6 +101,7 @@ export function generationForm(project: Project, batch: GenerationBatch | undefi
     </section>
     <section class="generation-section generation-handoffs" ${mode === 'frame_chain' ? '' : 'hidden'}><h3>首尾帧接力</h3>
       <div class="generation-handoff-list">${handoffRows(project, segments, edges)}</div></section>
+    ${batch?.mode === 'shared_clip' ? sharedSourceSection(project, batch) : ''}
     <p class="generation-form-error" role="alert" hidden></p>
     <div class="actions"><button type="submit" class="button button-primary">保存批次</button></div>
   </form>`;
@@ -236,6 +251,9 @@ export function readGenerationBatch(form: HTMLFormElement, project: Project): Ge
   }
   const handoffs = activeHandoffs(form, mode).map((edge) => ({ ...edge, note: edge.note.trim() }));
   const used = new Set(project.generation_batches.map((batch) => batch.id));
+  for (const shot of project.draft.shots) {
+    for (const take of shot.takes) if (take.source_range) used.add(take.source_range.batch_id);
+  }
   let number = 1;
   const batchId = () => `M${String(number).padStart(2, '0')}`;
   while (used.has(batchId())) number++;

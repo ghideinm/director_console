@@ -1,4 +1,4 @@
-import { latestTake, projectUrl, selectedTake } from './project.js';
+import { latestTake, projectUrl, selectedTake, takeDurationMs } from './project.js';
 import type { Project, ProjectSummary, Shot } from './project.js';
 import { escapeHtml, statuses, takeCode, videoTiming } from './view.js';
 
@@ -21,7 +21,7 @@ export function planExport(project: Project) {
     selected++;
     const asset = assets.get(take.asset_id);
     if (!asset) continue;
-    const { text, difference } = videoTiming(shot, project.fps, asset.duration_ms);
+    const { text, difference } = videoTiming(shot, project.fps, takeDurationMs(take, asset));
     if (difference) {
       timingDifferences++;
       issues.push({ shot, kind: 'timing', label: `选用 ${takeCode(take)} · ${difference} · ${text}` });

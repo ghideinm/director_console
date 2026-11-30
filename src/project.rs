@@ -262,6 +262,27 @@ pub struct Take {
     pub version: usize,
     pub status: TakeStatus,
     pub comments: Vec<Comment>,
+    #[serde(default)]
+    pub source_range: Option<SourceRange>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SourceRange {
+    pub batch_id: String,
+    pub from_frame: u32,
+    pub to_frame: u32,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+impl Take {
+    pub fn duration_ms(&self, asset: &Asset) -> Option<u64> {
+        self.source_range
+            .as_ref()
+            .map_or(asset.duration_ms, |range| {
+                range.end_ms.checked_sub(range.start_ms)
+            })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -283,6 +304,10 @@ pub enum Attach {
     },
     Take {
         shot_id: String,
+    },
+    SharedClip {
+        batch_id: String,
+        ranges: Vec<SourceRange>,
     },
     CustomTrackImage {
         track_id: String,
@@ -835,7 +860,10 @@ impl Project {
                 shot_id,
                 offset_frames,
             }) => self.add_audio(shot_id, id, offset_frames),
-            Some(Attach::Take { shot_id }) => self.add_take(&shot_id, id),
+            Some(Attach::Take { shot_id }) => self.add_take(&shot_id, id, None),
+            Some(Attach::SharedClip { batch_id, ranges }) => {
+                self.add_shared_clip(&batch_id, ranges, id)
+            }
             Some(Attach::CustomTrackImage { track_id, entry }) => {
                 self.attach_custom_track_image(&track_id, entry, id)
             }
@@ -884,7 +912,12 @@ impl Project {
             .ok_or_else(|| invalid(format!("音轨 {id} 不存在")))
     }
 
-    fn add_take(&mut self, shot_id: &str, asset_id: String) -> Result<()> {
+    fn add_take(
+        &mut self,
+        shot_id: &str,
+        asset_id: String,
+        source_range: Option<SourceRange>,
+    ) -> Result<()> {
         self.asset(&asset_id, AssetKind::Video)?;
         let shot = self.shot_mut(shot_id)?;
         shot.takes.push(Take {
@@ -893,7 +926,64 @@ impl Project {
             version: shot.takes.len() + 1,
             status: TakeStatus::Pending,
             comments: Vec::new(),
+            source_range,
         });
+        Ok(())
+    }
+
+    fn add_shared_clip(
+        &mut self,
+        batch_id: &str,
+        ranges: Vec<SourceRange>,
+        asset_id: String,
+    ) -> Result<()> {
+        let asset = self.asset(&asset_id, AssetKind::Video)?;
+        let duration = asset
+            .duration_ms
+            .ok_or_else(|| invalid("共用视频缺少有效时长"))?;
+        let batch = self
+            .generation_batches
+            .iter()
+            .find(|batch| batch.id == batch_id)
+            .ok_or_else(|| invalid(format!("生成批次 {batch_id} 不存在")))?;
+        if batch.mode != GenerationMode::SharedClip {
+            return Err(invalid(format!("生成批次 {batch_id} 未使用共用生成视频")));
+        }
+        if ranges.is_empty() || ranges.len() != batch.segments.len() {
+            return Err(invalid(format!(
+                "共用视频片段数与生成批次 {batch_id} 不一致"
+            )));
+        }
+        let mut previous_end = 0;
+        for (range, segment) in ranges.iter().zip(&batch.segments) {
+            if range.batch_id != batch_id
+                || range.from_frame != segment.from_frame
+                || range.to_frame != segment.to_frame
+            {
+                return Err(invalid(format!(
+                    "镜头 {} 的源帧区间与生成批次 {batch_id} 不一致",
+                    segment.shot_id
+                )));
+            }
+            if range.start_ms < previous_end
+                || range.start_ms >= range.end_ms
+                || range.end_ms > duration
+            {
+                return Err(invalid(format!(
+                    "镜头 {} 的共用视频时间区间重叠、无效或超出视频时长",
+                    segment.shot_id
+                )));
+            }
+            previous_end = range.end_ms;
+        }
+        let shot_ids: Vec<_> = batch
+            .segments
+            .iter()
+            .map(|segment| segment.shot_id.clone())
+            .collect();
+        for (shot_id, range) in shot_ids.iter().zip(ranges) {
+            self.add_take(shot_id, asset_id.clone(), Some(range))?;
+        }
         Ok(())
     }
 
@@ -905,13 +995,22 @@ impl Project {
         text: String,
     ) -> Result<()> {
         nonempty(&text, "审查意见")?;
-        let asset_id = self.shot_mut(shot_id)?.take_mut(take_id)?.asset_id.clone();
-        if self
-            .asset(&asset_id, AssetKind::Video)?
-            .duration_ms
-            .is_none_or(|duration| at_ms > duration)
-        {
-            return Err(invalid("批注时间点超出视频时长"));
+        let shot = self
+            .draft
+            .shots
+            .iter()
+            .find(|shot| shot.id == shot_id)
+            .ok_or_else(|| invalid(format!("镜头 {shot_id} 不存在")))?;
+        let take = &shot.takes[shot.take_index(take_id)?];
+        let duration = take.duration_ms(self.asset(&take.asset_id, AssetKind::Video)?);
+        if duration.is_none_or(|duration| {
+            at_ms > duration || (take.source_range.is_some() && at_ms == duration)
+        }) {
+            return Err(invalid(if take.source_range.is_some() {
+                "批注时间点超出共用视频片段时长"
+            } else {
+                "批注时间点超出视频时长"
+            }));
         }
         self.shot_mut(shot_id)?
             .take_mut(take_id)?
@@ -1011,11 +1110,16 @@ impl Shot {
             .ok_or_else(|| invalid(format!("镜头 {} 未关联这张参考图", self.id)))
     }
 
-    fn take_mut(&mut self, id: &str) -> Result<&mut Take> {
+    fn take_index(&self, id: &str) -> Result<usize> {
         self.takes
-            .iter_mut()
-            .find(|take| take.id == id)
+            .iter()
+            .position(|take| take.id == id)
             .ok_or_else(|| invalid(format!("镜头 {} 的视频版本不存在", self.id)))
+    }
+
+    fn take_mut(&mut self, id: &str) -> Result<&mut Take> {
+        let index = self.take_index(id)?;
+        Ok(&mut self.takes[index])
     }
 }
 

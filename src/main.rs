@@ -67,7 +67,7 @@ enum Action {
         #[arg(long)]
         change: PathBuf,
     },
-    /// 导入素材，指定镜号时一起完成挂接
+    /// 导入素材，可挂接到单镜或共用原片批次
     Import {
         id: String,
         #[arg(long)]
@@ -76,6 +76,9 @@ enum Action {
         kind: Kind,
         #[arg(long)]
         shot: Option<String>,
+        /// 按已保存的批次区间给各镜导入待审版本
+        #[arg(long, conflicts_with = "shot")]
+        batch: Option<String>,
         #[arg(long, default_value_t = 0)]
         offset_frames: u32,
         file: PathBuf,
@@ -130,6 +133,7 @@ async fn main() -> anyhow::Result<()> {
             revision,
             kind,
             shot,
+            batch,
             offset_frames,
             file,
         } => {
@@ -150,6 +154,7 @@ async fn main() -> anyhow::Result<()> {
                 shot_id: shot,
                 offset_frames,
                 custom_track_entry: None,
+                generation_batch_id: batch,
             };
             print_json(&intake.commit(&store, &id, name, options)?)
         }

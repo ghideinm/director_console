@@ -6,12 +6,14 @@ export interface ProjectSummary { id: string; title: string; revision: number }
 export interface Entity { id: string; name: string; description: string }
 export interface Scene { id: string; title: string; location_id: string; description: string }
 interface Comment { id: string; at_ms: number; text: string }
+export interface SourceRange { batch_id: string; from_frame: number; to_frame: number; start_ms: number; end_ms: number }
 export interface Take {
   id: string;
   asset_id: string;
   version: number;
   status: TakeStatus;
   comments: Comment[];
+  source_range?: SourceRange | null;
 }
 export interface Shot {
   id: string;
@@ -100,6 +102,11 @@ export function referenceImage(item: Project, shot: Shot): Asset | undefined {
 
 export function selectedTake(shot: Shot): Take | undefined {
   return shot.takes.find((item) => item.id === shot.selected_take_id);
+}
+
+export function takeDurationMs(take: Take, asset: Asset): number | null {
+  const range = take.source_range;
+  return range ? range.end_ms - range.start_ms : asset.duration_ms;
 }
 
 export function latestTake(shot: Shot): Take | undefined {

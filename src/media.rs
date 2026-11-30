@@ -1,7 +1,8 @@
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Seek, Write};
+use std::io::{self, BufRead, BufReader, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,8 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 use crate::project::{
-    Asset, AssetKind, Attach, Change, CustomTrackEntry, Project, Store, StoreError, TakeStatus,
+    Asset, AssetKind, Attach, Change, CustomTrackEntry, GenerationBatch, GenerationMode, Project,
+    SourceRange, Store, StoreError, TakeStatus,
 };
 
 pub const MAX_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
@@ -58,21 +60,8 @@ impl Intake {
             shot_id,
             offset_frames,
             custom_track_entry,
+            generation_batch_id,
         } = options;
-        let attach = match custom_track_entry {
-            Some((track_id, entry)) if kind == AssetKind::Image && shot_id.is_none() => {
-                Some(Attach::CustomTrackImage { track_id, entry })
-            }
-            Some(_) => return Err(StoreError::Invalid("自定义标记只能单独导入图片".into())),
-            None => shot_id.map(|shot_id| match kind {
-                AssetKind::Image => Attach::Reference { shot_id },
-                AssetKind::Audio => Attach::Audio {
-                    shot_id,
-                    offset_frames,
-                },
-                AssetKind::Video => Attach::Take { shot_id },
-            }),
-        };
         let source = self.source();
         let size = fs::metadata(&source).context("无法读取暂存素材")?.len();
         if size == 0 || size > MAX_UPLOAD_BYTES {
@@ -82,7 +71,49 @@ impl Intake {
         }
         let name = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
         let (extension, content_type) = file_format(name, kind)?;
-        let duration_ms = probe(&source, kind)?;
+        let media = probe(&source, kind)?;
+        let mut duration_ms = media.duration_ms;
+        let attach = match (generation_batch_id, custom_track_entry) {
+            (Some(batch_id), None)
+                if kind == AssetKind::Video && shot_id.is_none() && offset_frames == 0 =>
+            {
+                let project = store.load(project_id)?;
+                if project.revision != expected_revision {
+                    return Err(StoreError::Conflict {
+                        expected: expected_revision,
+                        actual: project.revision,
+                    });
+                }
+                let batch = project
+                    .generation_batches
+                    .iter()
+                    .find(|batch| batch.id == batch_id && batch.mode == GenerationMode::SharedClip)
+                    .ok_or_else(|| StoreError::Invalid(format!("找不到共用原片批次 {batch_id}")))?;
+                let ranges = source_ranges(&source, batch)?;
+                // Container duration can exclude the positive start offset of its streams.
+                duration_ms = duration_ms
+                    .into_iter()
+                    .chain(media.stream_end_ms)
+                    .chain(ranges.iter().map(|range| range.end_ms))
+                    .max();
+                Some(Attach::SharedClip { batch_id, ranges })
+            }
+            (Some(_), _) => return Err(StoreError::Invalid("共用原片批次只能单独导入视频".into())),
+            (None, Some((track_id, entry))) if kind == AssetKind::Image && shot_id.is_none() => {
+                Some(Attach::CustomTrackImage { track_id, entry })
+            }
+            (None, Some(_)) => {
+                return Err(StoreError::Invalid("自定义标记只能单独导入图片".into()));
+            }
+            (None, None) => shot_id.map(|shot_id| match kind {
+                AssetKind::Image => Attach::Reference { shot_id },
+                AssetKind::Audio => Attach::Audio {
+                    shot_id,
+                    offset_frames,
+                },
+                AssetKind::Video => Attach::Take { shot_id },
+            }),
+        };
         let id = Uuid::new_v4().to_string();
         let filename = format!("{id}.{extension}");
         let asset = Asset {
@@ -119,6 +150,7 @@ pub struct ImportOptions {
     pub shot_id: Option<String>,
     pub offset_frames: u32,
     pub custom_track_entry: Option<(String, CustomTrackEntry)>,
+    pub generation_batch_id: Option<String>,
 }
 
 fn file_format(name: &str, kind: AssetKind) -> Result<(String, &'static str), StoreError> {
@@ -152,6 +184,8 @@ struct Probe {
 struct Stream {
     codec_type: String,
     codec_name: Option<String>,
+    start_time: Option<String>,
+    duration: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -160,7 +194,12 @@ struct Format {
     duration: Option<String>,
 }
 
-fn probe(path: &Path, kind: AssetKind) -> Result<Option<u64>, StoreError> {
+struct MediaProbe {
+    duration_ms: Option<u64>,
+    stream_end_ms: Option<u64>,
+}
+
+fn probe(path: &Path, kind: AssetKind) -> Result<MediaProbe, StoreError> {
     let output = Command::new("ffprobe")
         .args([
             "-v",
@@ -168,7 +207,7 @@ fn probe(path: &Path, kind: AssetKind) -> Result<Option<u64>, StoreError> {
             "-protocol_whitelist",
             "file",
             "-show_entries",
-            "stream=codec_type,codec_name:format=format_name,duration",
+            "stream=codec_type,codec_name,start_time,duration:format=format_name,duration",
             "-of",
             "json",
         ])
@@ -210,16 +249,153 @@ fn probe(path: &Path, kind: AssetKind) -> Result<Option<u64>, StoreError> {
         return Err(StoreError::Invalid("文件内容与所选素材类型不匹配".into()));
     }
     if kind == AssetKind::Image {
-        return Ok(None);
+        return Ok(MediaProbe {
+            duration_ms: None,
+            stream_end_ms: None,
+        });
     }
     let duration_ms = data
         .format
         .duration
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|value| value.is_finite() && *value > 0.0)
+        .as_deref()
+        .and_then(finite_seconds)
+        .filter(|value| *value > 0.0)
         .map(|seconds| (seconds * 1000.0).round().max(1.0) as u64)
         .ok_or_else(|| StoreError::Invalid("无法确定素材时长".into()))?;
-    Ok(Some(duration_ms))
+    let stream_end_ms = data
+        .streams
+        .iter()
+        .filter_map(|stream| {
+            let start = finite_seconds(stream.start_time.as_deref()?)?;
+            let duration = finite_seconds(stream.duration.as_deref()?)?;
+            (duration > 0.0).then(|| boundary_ms(start + duration))
+        })
+        .max();
+    Ok(MediaProbe {
+        duration_ms: Some(duration_ms),
+        stream_end_ms,
+    })
+}
+
+fn finite_seconds(value: &str) -> Option<f64> {
+    value.parse::<f64>().ok().filter(|value| value.is_finite())
+}
+
+fn boundary_ms(seconds: f64) -> u64 {
+    // Seek at or just after the frame's timestamp rather than the preceding frame.
+    (seconds * 1000.0 - 0.000_001).ceil() as u64
+}
+
+fn read_source_frames(
+    reader: impl BufRead,
+    boundaries: &mut BTreeMap<u32, Option<u64>>,
+    end_frame: u32,
+) -> Result<bool, StoreError> {
+    let mut index = 0;
+    let mut last_timestamp = None;
+    let mut last_end = None;
+    for line in reader.lines() {
+        let line = line.context("无法读取原片帧信息")?;
+        let Some(frame) = line.strip_prefix("frame|") else {
+            continue;
+        };
+        let mut timestamp = None;
+        let mut duration = None;
+        for (key, value) in frame.split('|').filter_map(|field| field.split_once('=')) {
+            match key {
+                "best_effort_timestamp_time" => timestamp = finite_seconds(value),
+                "duration_time" | "pkt_duration_time" if duration.is_none() => {
+                    duration = finite_seconds(value).filter(|&value| value > 0.0);
+                }
+                _ => {}
+            }
+        }
+        let timestamp = timestamp
+            .filter(|&time| last_timestamp.is_none_or(|previous| time > previous))
+            .ok_or_else(|| StoreError::Invalid(format!("原片第 {index} 帧缺少可用的顺序时间戳")))?;
+        if let Some(point) = boundaries.get_mut(&index) {
+            *point = Some(boundary_ms(timestamp));
+        }
+        if index == end_frame {
+            return Ok(true);
+        }
+        last_timestamp = Some(timestamp);
+        last_end = duration.map(|duration| timestamp + duration);
+        index += 1;
+    }
+    if index == end_frame
+        && let Some(last_end) = last_end
+    {
+        boundaries.insert(index, Some(boundary_ms(last_end)));
+    }
+    Ok(false)
+}
+
+fn source_ranges(path: &Path, batch: &GenerationBatch) -> Result<Vec<SourceRange>, StoreError> {
+    let mut boundaries: BTreeMap<_, _> = batch
+        .segments
+        .iter()
+        .flat_map(|segment| [(segment.from_frame, None), (segment.to_frame, None)])
+        .collect();
+    let end_frame = *boundaries
+        .last_key_value()
+        .context("共用原片批次没有镜头")?
+        .0;
+    let errors = tempfile::tempfile().context("无法暂存原片探测日志")?;
+    let mut reader = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-select_streams",
+            "V:0",
+            "-show_frames",
+            "-show_entries",
+            "frame=best_effort_timestamp_time,duration_time,pkt_duration_time",
+            "-of",
+            "compact=p=1:nk=0",
+        ])
+        .arg(path)
+        .stdout(Stdio::piped())
+        .stderr(errors.try_clone().context("无法复制原片探测日志")?)
+        .spawn()
+        .context("无法启动 ffprobe，请先安装 FFmpeg")?;
+    let stdout = reader.stdout.take().expect("ffprobe stdout is piped");
+    let mut frames_reader = BufReader::new(stdout);
+    let frames = read_source_frames(&mut frames_reader, &mut boundaries, end_frame);
+    // Both normal early completion and parse errors can leave ffprobe decoding more frames.
+    if !matches!(frames, Ok(false)) {
+        let _ = reader.kill();
+    }
+    drop(frames_reader);
+    let status = reader.wait().context("无法完成原片探测")?;
+    if (!frames? && !status.success())
+        || errors.metadata().context("无法读取原片探测日志")?.len() > 0
+    {
+        return Err(StoreError::Invalid("原片无法完整解码到指定区间".into()));
+    }
+    batch
+        .segments
+        .iter()
+        .map(|segment| {
+            let point = |frame| {
+                boundaries[&frame].ok_or_else(|| {
+                    StoreError::Invalid(format!(
+                        "镜头 {} 所需的原片边界 {frame} 不存在或没有时间戳，请核对源视频帧数",
+                        segment.shot_id
+                    ))
+                })
+            };
+            Ok(SourceRange {
+                batch_id: batch.id.clone(),
+                from_frame: segment.from_frame,
+                to_frame: segment.to_frame,
+                start_ms: point(segment.from_frame)?,
+                end_ms: point(segment.to_frame)?,
+            })
+        })
+        .collect()
 }
 
 pub fn apply(
@@ -251,6 +427,8 @@ struct EditShot<'a> {
     selected_version: Option<usize>,
     video_duration_ms: Option<u64>,
     file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_range: Option<&'a SourceRange>,
 }
 
 struct ExportClip<'a> {
@@ -308,6 +486,7 @@ fn plan_selected_export<'a>(
 ) -> Result<(EditManifest<'a>, Vec<ExportClip<'a>>), StoreError> {
     let mut shots = Vec::with_capacity(project.draft.shots.len());
     let mut clips = Vec::new();
+    let mut shared_sources = HashSet::new();
     let mut start = 0;
     for (index, shot) in project.draft.shots.iter().enumerate() {
         let mut entry = EditShot {
@@ -318,6 +497,7 @@ fn plan_selected_export<'a>(
             selected_version: None,
             video_duration_ms: None,
             file: None,
+            source_range: None,
         };
         if let Some(selected) = &shot.selected_take_id {
             let take = shot
@@ -337,22 +517,36 @@ fn plan_selected_export<'a>(
                         shot.id, take.version
                     ))
                 })?;
-            let extension = asset.filename.rsplit_once('.').context("素材缺少扩展名")?.1;
-            let archive_name = format!(
-                "clips/{:03}-{}-v{:02}.{extension}",
-                index + 1,
-                shot.id,
-                take.version
-            );
+            let source_range = take.source_range.as_ref();
+            let (archive_name, include) = if let Some(range) = source_range {
+                (
+                    format!("sources/{}-{}", range.batch_id, asset.filename),
+                    shared_sources.insert(&asset.id),
+                )
+            } else {
+                let extension = asset.filename.rsplit_once('.').context("素材缺少扩展名")?.1;
+                (
+                    format!(
+                        "clips/{:03}-{}-v{:02}.{extension}",
+                        index + 1,
+                        shot.id,
+                        take.version
+                    ),
+                    true,
+                )
+            };
             entry.file = Some(archive_name.clone());
             entry.selected_version = Some(take.version);
-            entry.video_duration_ms = asset.duration_ms;
-            clips.push(ExportClip {
-                path: media_dir.join(&asset.filename),
-                archive_name,
-                shot_id: &shot.id,
-                version: take.version,
-            });
+            entry.video_duration_ms = take.duration_ms(asset);
+            entry.source_range = source_range;
+            if include {
+                clips.push(ExportClip {
+                    path: media_dir.join(&asset.filename),
+                    archive_name,
+                    shot_id: &shot.id,
+                    version: take.version,
+                });
+            }
         }
         shots.push(entry);
         start += u64::from(shot.duration_frames);
@@ -409,4 +603,24 @@ pub fn export_selected(
     let mut file = archive.finish().context("无法完成导出")?;
     file.rewind().context("无法读取导出内容")?;
     Ok((file, project.revision))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_source_frames;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn source_frames_keep_positive_timestamps_and_the_actual_video_end() {
+        let frames = concat!(
+            "frame|best_effort_timestamp_time=1.000000|duration_time=0.041667\n",
+            "frame|best_effort_timestamp_time=1.041667|duration_time=0.041667|pkt_duration_time=N/A\n",
+        );
+        let mut boundaries = BTreeMap::from([(0, None), (1, None), (2, None)]);
+        assert!(!read_source_frames(frames.as_bytes(), &mut boundaries, 2).unwrap());
+        assert_eq!(
+            boundaries,
+            BTreeMap::from([(0, Some(1000)), (1, Some(1042)), (2, Some(1084))])
+        );
+    }
 }
