@@ -126,6 +126,33 @@ async function overviewZoom(page, anchor = 0.5) {
   })()`);
 }
 
+async function acceptBrowserConfirmation(page, selector) {
+  let listen;
+  const prompt = new Promise((resolve) => {
+    listen = ({ data }) => {
+      const { method } = JSON.parse(data);
+      if (method === 'Page.javascriptDialogOpening') resolve(true);
+    };
+  });
+  page.socket.addEventListener('message', listen);
+  try {
+    const clicked = page.click(selector);
+    if (await Promise.race([prompt, clicked.then(() => false)])) {
+      await page.send('Page.handleJavaScriptDialog', { accept: true });
+    }
+    await clicked;
+  } finally {
+    page.socket.removeEventListener('message', listen);
+  }
+}
+
+async function closeTimeline(page, discard = false) {
+  const selector = '.timeline-panel [data-action="timeline-close"]';
+  if (discard) await acceptBrowserConfirmation(page, selector);
+  else await page.click(selector);
+  await page.until(`!document.querySelector('.timeline-panel')`, '关闭时间轴详情');
+}
+
 async function verifyOverviewZoom(page) {
   const initial = await overviewZoom(page);
   assert.equal(initial.level, 0);
@@ -183,6 +210,7 @@ async function verifyOverviewZoom(page) {
   assert.equal(fitted.scroll, 0);
   assert(fitted.overflow <= 1, '恢复全览后应完整显示时间轴');
   await page.click('.overview-clip[data-id="S01"]');
+  await closeTimeline(page);
 }
 
 async function openGalleryReference(page, scope, index) {
@@ -231,13 +259,16 @@ async function verifyPreview(page, media) {
   const secondImage = await page.until(`document.querySelector('#preview-image')?.naturalWidth === 160 && document.querySelector('#preview-image').src`, '解码第二镜参考图');
   await page.click('[data-action="tab"][data-tab="overview"]');
   await page.until(`document.querySelectorAll('.overview-reference img').length === 2 && document.querySelector('.overview-audio-clip')?.textContent === 'preview.wav'`, '总览显示参考图和音轨');
-  await page.click('.overview-references .overview-reference[data-action="preview-reference"]:first-child');
+  await page.click('.overview-references .overview-reference[data-action="timeline-open"][data-kind="reference"][data-id="S01"]');
+  await page.click('.timeline-panel .timeline-image-preview');
   assert.equal(await dialogReference(page, '1 / 2'), firstImage);
   await closeReference(page);
-  await page.click('.overview-clip[data-id="S01"]');
-  await openGalleryReference(page, '.overview-detail', 1);
+  await openGalleryReference(page, '.timeline-panel', 1);
   assert.equal(await dialogReference(page, '2 / 2'), alternateReference);
   await closeReference(page);
+  await closeTimeline(page);
+  await page.click('.overview-clip[data-id="S01"]');
+  await closeTimeline(page);
 
   await page.click('[data-action="tab"][data-tab="preview"]');
   await page.evaluate(`(() => {
@@ -290,6 +321,7 @@ async function verifyReview(page, media, alternateReference) {
   await page.send('Page.reload');
   await page.until(`document.querySelector('.overview-review-button[data-id="S01"]')?.textContent.includes('v02 · 通过')`, '重开后总览保留通过状态');
   await page.click('.overview-review-button[data-id="S01"]');
+  await page.click('.timeline-panel [data-action="timeline-full-review"]');
   await page.until(`document.querySelector('.take-button[aria-current="true"]')?.textContent.includes('选用')`, '审查页定位已选版本');
   await page.click('.take-list li:nth-child(1) .take-button');
   assert.match(await page.evaluate(`document.querySelector('.take-button[aria-current="true"]').textContent`), /返工/);
@@ -399,7 +431,7 @@ async function verifyGenerationBatch(page, project) {
   await page.until(`document.querySelectorAll('.overview-generation .overview-batch-marker').length === 2
     && document.querySelector('.overview-handoff[data-before="S01"][data-after="S02"]')`, '重开后总览显示批次的两段和接力');
   await page.click('.overview-generation .overview-batch-marker[data-shot-id="S01"]');
-  await page.until(`document.querySelector(${JSON.stringify(batchForm)})`, '从总览进入对应批次编辑');
+  await page.until(`document.querySelector(${JSON.stringify(`.timeline-panel ${batchForm}`)})`, '从总览进入对应批次编辑');
   const restored = await page.evaluate(`(() => {
     const link = document.querySelector(${JSON.stringify(batchHandoff)});
     return [link.querySelector('[name="enabled"]').checked, link.querySelector('[name="tail_asset_id"]').value,
@@ -410,12 +442,77 @@ async function verifyGenerationBatch(page, project) {
   const unlinked = await saveGenerationBatch(page, project);
   assert.equal(unlinked.mode, 'frame_chain');
   assert.deepEqual(unlinked.handoffs, []);
-  await page.click('[data-action="tab"][data-tab="overview"]');
+  await closeTimeline(page);
   assert.equal(await page.evaluate(`document.querySelectorAll('.overview-handoff').length`), 0);
 }
 
-async function verifyCustomTrack(page, project) {
-  // A third shot lets the two markers leave an actual gap on the overview timeline.
+async function saveTimelineForm(page, url, kind, values = {}) {
+  const { revision } = await json(url);
+  await page.evaluate(`(() => {
+    const form = document.querySelector('.timeline-panel form[data-form="${kind}"]');
+    for (const [name, value] of Object.entries(${JSON.stringify(values)})) form.elements.namedItem(name).value = String(value);
+    form.requestSubmit();
+  })()`);
+  const saved = await retry(async () => {
+    const current = await json(url);
+    return current.revision > revision && current;
+  }, `保存时间轴 ${kind}`, signal);
+  await page.until(`!document.querySelector('#work-status').textContent`, '时间轴保存结束');
+  return saved;
+}
+
+async function chooseTimelineImage(page, path) {
+  const { root } = await page.send('DOM.getDocument');
+  const { nodeId } = await page.send('DOM.querySelector', {
+    nodeId: root.nodeId, selector: '.timeline-panel form[data-form="custom-entry"] input[name="file"]',
+  });
+  assert(nodeId, '自定义标注面板提供本地图片选择');
+  await page.send('DOM.setFileInputFiles', { nodeId, files: [path] });
+}
+
+async function verifyTimelineCrossEdit(page, project) {
+  for (const [kind, id, form] of [['scene', 'A01', 'scene'], ['cast', 'C01', 'entity']]) {
+    await page.click(`[data-action="timeline-open"][data-kind="${kind}"][data-id="${id}"]`);
+    await page.until(`document.querySelector('.timeline-panel form[data-form="${form}"]')`, `总览打开 ${kind} 详情`);
+    await closeTimeline(page);
+  }
+  await page.click('.overview-clip[data-id="S01"]');
+  const updatedTitle = '查阅资料并核对';
+  const changed = await saveTimelineForm(page, project, 'shot', { title: updatedTitle });
+  assert.equal(changed.draft.shots[0].title, updatedTitle);
+  await closeTimeline(page);
+  await page.click('[data-action="tab"][data-tab="draft"]');
+  await page.click('.shot-item[data-id="S01"]');
+  assert.equal(await page.evaluate(`document.querySelector('form[data-form="shot"]').elements.title.value`), updatedTitle);
+  await page.evaluate(`(() => {
+    const form = document.querySelector('form[data-form="shot"]');
+    form.elements.title.value = '查阅资料';
+    form.requestSubmit();
+  })()`);
+  await page.until(`!document.querySelector('#work-status').textContent && document.querySelector('.shot-item[data-id="S01"]')?.textContent.includes('查阅资料')
+    && !document.querySelector('.shot-item[data-id="S01"]')?.textContent.includes(${JSON.stringify(updatedTitle)})`, '剧情页保存后使用同一分镜');
+  await page.click('[data-action="tab"][data-tab="overview"]');
+  const clip = await page.evaluate(`document.querySelector('.overview-clip[data-id="S01"]').textContent`);
+  assert.match(clip, /查阅资料/);
+  assert.doesNotMatch(clip, /并核对/);
+
+  await page.click('[data-action="overview-zoom-in"]');
+  await page.evaluate(`document.querySelector('.overview-viewport').scrollLeft = 50`);
+  const before = await overviewZoom(page);
+  await page.click('.overview-audio-clip[data-kind="audio"]');
+  await page.until(`document.querySelector('.timeline-panel form[data-form="move-audio"]')`, '总览打开对应音轨');
+  await page.click('.timeline-panel [data-action="timeline-full-preview"]');
+  await page.until(`document.querySelector('#preview-shot')?.textContent === 'S01'`, '进入对应分镜的完整预演');
+  await page.click('[data-action="tab"][data-tab="overview"]');
+  await page.until(`document.querySelector('.timeline-panel form[data-form="move-audio"]')`, '从预演返回原时间轴详情');
+  const after = await overviewZoom(page);
+  assert.equal(after.level, before.level);
+  assert.equal(after.scroll, before.scroll);
+  await closeTimeline(page);
+  await page.click('[data-action="overview-zoom-fit"]');
+}
+
+async function verifyCustomTrack(page, project, media) {
   await page.click('[data-action="tab"][data-tab="draft"]');
   await page.click('.shot-item[data-id="S02"]');
   await page.click('button[data-action="add-shot"][data-after="S02"]');
@@ -425,62 +522,114 @@ async function verifyCustomTrack(page, project) {
   const standardLanes = await page.evaluate(existingRows);
   assert.equal(await page.evaluate(`document.querySelectorAll('.overview-custom').length`), 0);
 
-  await page.click('[data-action="custom-track-new"]');
-  await page.until(`document.querySelector('#custom-track-dialog[open]')`, '在总览直接打开新增轨道');
-  assert.equal(await page.evaluate(`document.querySelectorAll('.custom-track-entry').length`), 0);
-  const trackForm = 'form[data-form="custom-track"]';
+  await page.click('[data-action="timeline-add"]');
+  await page.click('.timeline-panel [data-action="timeline-create"][data-kind="custom"]');
   const trackTitle = '分镜校对';
-  const entries = [{ shot_id: 'S01', label: '核对人物位置' }, { shot_id: 'S03', label: '检查收尾构图' }];
-  await page.evaluate(`document.querySelector(${JSON.stringify(trackForm)}).elements.title.value = ${JSON.stringify(trackTitle)}`);
-  await page.evaluate(`document.querySelector(${JSON.stringify(trackForm)}).requestSubmit()`);
-  await page.until(`document.querySelector('.overview-custom-label') && !document.querySelector('#custom-track-dialog[open]')`, '空轨也能保存并显示');
-  const [emptyTrack] = (await json(project)).custom_tracks;
+  const created = await saveTimelineForm(page, project, 'custom-track', { title: trackTitle });
+  const [emptyTrack] = created.custom_tracks;
   assert.equal(emptyTrack.title, trackTitle);
   assert.deepEqual(emptyTrack.entries, []);
-  await page.click('.overview-custom-label');
-  for (const { shot_id: shotId, label } of entries) {
-    await page.evaluate(`(() => {
-      const select = document.querySelector(${JSON.stringify(trackForm)}).elements.add_shot;
-      select.value = ${JSON.stringify(shotId)};
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    })()`);
-    await page.click('[data-custom-action="add-shot"]');
-    const field = `.custom-track-entry[data-shot-id="${shotId}"] [name="label"]`;
-    await page.evaluate(`document.querySelector(${JSON.stringify(field)}).value = ${JSON.stringify(label)}`);
-  }
-  await page.evaluate(`document.querySelector(${JSON.stringify(trackForm)}).requestSubmit()`);
-  await page.until(`document.querySelectorAll('.overview-custom-marker').length === 2 && !document.querySelector('#custom-track-dialog[open]')`, '保存时关闭编辑并显示两处标注');
-
-  const { custom_tracks: tracks } = await json(project);
-  assert.equal(tracks.length, 1);
-  const [track] = tracks;
-  assert.equal(track.id, emptyTrack.id);
-  assert.equal(track.title, trackTitle);
-  assert.deepEqual(track.entries, entries);
-  const trackLabel = `.overview-custom[data-track-id="${track.id}"] .overview-custom-label`;
+  const trackLabel = `.overview-custom[data-track-id="${emptyTrack.id}"] .overview-custom-label`;
   assert.equal(await page.evaluate(`document.querySelector(${JSON.stringify(trackLabel)})?.textContent.trim()`), trackTitle);
+  const reusedImage = created.draft.shots[0].reference_asset_ids[0];
+  const entries = [
+    { shot_id: 'S01', label: '核对人物位置', offset_frames: null, image_asset_id: null },
+    { shot_id: 'S01', label: '点标记一', offset_frames: 8, image_asset_id: reusedImage },
+    { shot_id: 'S01', label: '点标记二', offset_frames: 8, image_asset_id: null },
+  ];
+  const startEntry = async (discard = false) => {
+    await closeTimeline(page, discard);
+    await page.click(trackLabel);
+    await page.click('.timeline-panel-header [data-action="timeline-add"]');
+    await page.click('.timeline-panel [data-action="timeline-custom-entry-add"]');
+  };
+  for (const entry of entries) {
+    await startEntry();
+    const saved = await saveTimelineForm(page, project, 'custom-entry', {
+      ...entry, offset_frames: entry.offset_frames ?? '', image_asset_id: entry.image_asset_id ?? '',
+    });
+    assert.equal(saved.assets.length, created.assets.length, '绑定已存在的图不重复导入');
+  }
+
+  await startEntry();
+  await chooseTimelineImage(page, media.firstImage);
+  await page.until(`(() => {
+    const image = document.querySelector('.timeline-panel .custom-entry-preview img');
+    return image?.src.startsWith('blob:') && image.naturalWidth === 160;
+  })()`, '提交前在面板预览本地配图');
+  const beforeCancel = await json(project);
+  assert.equal(beforeCancel.assets.length, created.assets.length, '选择图片不提前导入');
+  await startEntry(true);
+  const canceled = await json(project);
+  assert.equal(canceled.revision, beforeCancel.revision);
+  assert.equal(canceled.assets.length, beforeCancel.assets.length);
+  assert.deepEqual(canceled.custom_tracks, beforeCancel.custom_tracks);
+
+  await chooseTimelineImage(page, media.audio);
+  await page.evaluate(`document.querySelector('.timeline-panel form[data-form="custom-entry"]').requestSubmit()`);
+  await page.until(`document.querySelector('.timeline-panel [data-timeline-error]:not([hidden])')?.textContent`, '不匹配的素材在原面板报告错误');
+  const rejected = await json(project);
+  assert.equal(rejected.revision, canceled.revision);
+  assert.equal(rejected.assets.length, canceled.assets.length);
+  assert.deepEqual(rejected.custom_tracks, canceled.custom_tracks);
+
+  await chooseTimelineImage(page, media.firstImage);
+  const uploaded = await saveTimelineForm(page, project, 'custom-entry', { shot_id: 'S03', label: '检查收尾构图', offset_frames: '' });
+  assert.equal(uploaded.assets.length, created.assets.length + 1);
+  const [track] = uploaded.custom_tracks;
+  assert.equal(track.id, emptyTrack.id);
+  const finalEntry = track.entries.at(-1);
+  assert.equal(finalEntry.shot_id, 'S03');
+  assert.equal(finalEntry.offset_frames, null);
+  assert.equal(finalEntry.image_asset_id, uploaded.assets.at(-1).id);
+  assert.deepEqual(track.entries.slice(0, 3).map(({ id, ...entry }) => entry), entries);
+  assert.equal(new Set(track.entries.map((entry) => entry.id)).size, 4);
+
   const markers = await page.evaluate(`Array.from(document.querySelectorAll('.overview-custom-marker'), (marker) => {
     const clip = document.querySelector('.overview-clip[data-id="' + marker.dataset.shotId + '"]');
+    const position = (node, property) => parseFloat(node.style.getPropertyValue(property));
     return {
-      shotId: marker.dataset.shotId,
-      label: marker.textContent.trim(),
-      aligned: ['--start', '--length'].every((property) => marker.style.getPropertyValue(property) === clip.style.getPropertyValue(property)),
+      entryId: marker.dataset.itemId,
+      relativeStart: (position(marker, '--start') - position(clip, '--start')) / position(clip, '--length'),
+      relativeLength: position(marker, '--length') / position(clip, '--length'),
+      top: marker.getBoundingClientRect().top,
+      bottom: marker.getBoundingClientRect().bottom,
     };
   })`);
-  assert.deepEqual(markers, entries.map(({ shot_id: shotId, label }) => ({ shotId, label, aligned: true })));
+  const expectedPositions = [0, 8 / 36, 8 / 36, 0];
+  assert.equal(markers.length, expectedPositions.length);
+  for (const [index, entry] of track.entries.entries()) {
+    const marker = markers.find(({ entryId }) => entryId === entry.id);
+    assert(Math.abs(marker.relativeStart - expectedPositions[index]) < 0.005, `标记 ${entry.id} 对齐分镜范围或镜内帧`);
+    assert.equal(marker.relativeLength, entry.offset_frames == null ? 1 : 0);
+  }
+  const sameShot = track.entries.slice(0, 3).map(({ id }) => markers.find((marker) => marker.entryId === id));
+  assert(sameShot[0].bottom <= sameShot[1].top && sameShot[1].bottom <= sameShot[2].top, '整镜和同帧点各有独立点击范围');
   assert.deepEqual(await page.evaluate(existingRows), standardLanes);
 
   await page.evaluate(`window.e2eBeforeTrackReload = true`);
   await page.send('Page.reload');
-  await page.until(`!window.e2eBeforeTrackReload && document.querySelectorAll('.overview-custom-marker').length === 2`, '刷新后总览保留自定义轨');
-  await page.click('.overview-custom-marker[data-shot-id="S01"]');
-  assert.equal(await page.evaluate(`document.querySelector(${JSON.stringify(trackForm)}).elements.title.value`), trackTitle);
-  const updated = '确认人物站位';
-  await page.evaluate(`document.querySelector('.custom-track-entry[data-shot-id="S01"] [name="label"]').value = ${JSON.stringify(updated)}`);
-  await page.click('.custom-track-entry[data-shot-id="S03"] [data-custom-action="remove-shot"]');
-  await page.evaluate(`document.querySelector(${JSON.stringify(trackForm)}).requestSubmit()`);
-  await page.until(`document.querySelectorAll('.overview-custom-marker').length === 1 && !document.querySelector('#custom-track-dialog[open]')`, '保存编辑结果和移除标注');
-  assert.deepEqual((await json(project)).custom_tracks, [{ ...track, entries: [{ shot_id: 'S01', label: updated }] }]);
+  await page.until(`!window.e2eBeforeTrackReload && document.querySelectorAll('.overview-custom-marker').length === 4`, '刷新保留整镜、同镜两点和上传配图');
+  await page.click(`.overview-custom-marker[data-item-id="${finalEntry.id}"]`);
+  await page.click('.timeline-panel .timeline-image-preview');
+  assert((await dialogReference(page, '1 / 1')).endsWith(`/${finalEntry.image_asset_id}`));
+  await closeReference(page);
+  await closeTimeline(page);
+
+  const shared = track.entries[1];
+  await page.click(`.overview-custom-marker[data-item-id="${shared.id}"]`);
+  const changed = await saveTimelineForm(page, project, 'custom-entry', { image_asset_id: '', label: '已确认位置' });
+  assert(changed.draft.shots[0].reference_asset_ids.includes(reusedImage), '解除标记配图不解除镜头参考图');
+  assert.equal(changed.assets.length, uploaded.assets.length);
+  assert.deepEqual(changed.custom_tracks[0].entries, track.entries.map((entry) =>
+    entry.id === shared.id ? { ...entry, image_asset_id: null, label: '已确认位置' } : entry));
+  await closeTimeline(page);
+  const removed = track.entries[2];
+  await page.click(`.overview-custom-marker[data-item-id="${removed.id}"]`);
+  await acceptBrowserConfirmation(page, '.timeline-panel [data-action="timeline-entry-delete"]');
+  await page.until(`document.querySelectorAll('.overview-custom-marker').length === 3`, '只移除选中的同镜点标记');
+  assert.deepEqual((await json(project)).custom_tracks[0].entries, changed.custom_tracks[0].entries.filter(({ id }) => id !== removed.id));
+  await closeTimeline(page);
   assert.deepEqual(await page.evaluate(existingRows), standardLanes);
 }
 
@@ -514,9 +663,10 @@ async function run() {
     await verifyReview(page, media, alternateReference);
     await verifyExport(page, directory, media, env);
     await verifyGenerationBatch(page, project);
-    await verifyCustomTrack(page, project);
+    await verifyTimelineCrossEdit(page, project);
+    await verifyCustomTrack(page, project, media);
     const saved = await json(project);
-    assert.equal(saved.assets.length, 6);
+    assert.equal(saved.assets.length, 7);
     assert.deepEqual(page.exceptions, [], '浏览器运行异常');
   } finally {
     try {

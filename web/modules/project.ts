@@ -52,7 +52,13 @@ export interface GenerationBatch {
   segments: GenerationSegment[];
   handoffs: GenerationHandoff[];
 }
-export interface CustomTrackEntry { shot_id: string; label: string }
+export interface CustomTrackEntry {
+  id: string;
+  shot_id: string;
+  label: string;
+  offset_frames: number | null;
+  image_asset_id: string | null;
+}
 export interface CustomTrack { id: string; title: string; entries: CustomTrackEntry[] }
 export interface Project extends ProjectSummary { premise: string; fps: number; draft: Draft; assets: Asset[]; audio: AudioCue[]; generation_batches: GenerationBatch[]; custom_tracks: CustomTrack[] }
 export interface TimedShot { shot: Shot; start: number; end: number }
@@ -62,6 +68,7 @@ export type Change =
   | { type: 'set_generation_batches'; batches: GenerationBatch[] }
   | { type: 'set_custom_tracks'; tracks: CustomTrack[] }
   | { type: 'update_project'; title: string; premise: string }
+  | { type: 'add_reference'; shot_id: string; asset_id: string }
   | { type: 'remove_reference'; shot_id: string; asset_id: string }
   | { type: 'move_audio'; cue_id: string; offset_frames: number }
   | { type: 'remove_audio'; cue_id: string }

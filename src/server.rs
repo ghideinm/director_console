@@ -17,7 +17,9 @@ use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::media::{self, ImportOptions, Intake, MAX_UPLOAD_BYTES};
-use crate::project::{AssetKind, Change, Project, ProjectSummary, Store, StoreError};
+use crate::project::{
+    AssetKind, Change, CustomTrackEntry, Project, ProjectSummary, Store, StoreError,
+};
 
 #[derive(Debug)]
 struct ApiError(StatusCode, String);
@@ -228,6 +230,8 @@ async fn upload(
     let mut kind = None;
     let mut shot_id = None;
     let mut offset = None;
+    let mut custom_track_id = None;
+    let mut custom_entry = None;
     while let Some(mut field) = multipart
         .next_field()
         .await
@@ -295,12 +299,37 @@ async fn upload(
                     "声音起点",
                 )?);
             }
+            Some("custom_track_id") if custom_track_id.is_none() => {
+                custom_track_id = Some(
+                    field
+                        .text()
+                        .await
+                        .map_err(|e| ApiError::invalid(e.body_text()))?,
+                );
+            }
+            Some("custom_entry") if custom_entry.is_none() => {
+                let value = field
+                    .text()
+                    .await
+                    .map_err(|e| ApiError::invalid(e.body_text()))?;
+                custom_entry = Some(
+                    serde_json::from_str::<CustomTrackEntry>(&value)
+                        .map_err(|_| ApiError::invalid("自定义标记格式无效"))?,
+                );
+            }
             _ => return Err(ApiError::invalid("素材字段未知或重复")),
         }
     }
     let filename = filename.ok_or_else(|| ApiError::invalid("请选择素材文件"))?;
     let expected_revision = revision.ok_or_else(|| ApiError::invalid("缺少项目版本"))?;
     let kind: AssetKind = kind.ok_or_else(|| ApiError::invalid("缺少素材类型"))?;
+    let custom_track_entry = match (custom_track_id, custom_entry) {
+        (None, None) => None,
+        (Some(track_id), Some(entry)) if shot_id.is_none() && offset.is_none() => {
+            Some((track_id, entry))
+        }
+        _ => return Err(ApiError::invalid("请单独提供自定义轨道和标记信息")),
+    };
     blocking(move || {
         let result = intake.commit(
             &store,
@@ -311,6 +340,7 @@ async fn upload(
                 kind,
                 shot_id,
                 offset_frames: offset.unwrap_or(0),
+                custom_track_entry,
             },
         )?;
         Ok((StatusCode::CREATED, Json(result)))

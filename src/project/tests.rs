@@ -313,6 +313,8 @@ fn custom_tracks_remain_project_local_and_survive_reopen_and_shot_removal() {
     let reopened = directory.store().load(&saved.id).unwrap();
     assert_eq!(reopened.custom_tracks[0].title, "灯光核对");
     assert_eq!(reopened.custom_tracks[0].entries[0].label, "开灯");
+    assert_eq!(reopened.custom_tracks[0].entries[0].id, "S01");
+    assert!(reopened.custom_tracks[0].entries[0].offset_frames.is_none());
     assert!(reopened.custom_tracks[1].entries.is_empty());
     assert!(
         store
@@ -353,7 +355,7 @@ fn invalid_custom_tracks_do_not_replace_saved_tracks() {
         ),
         (
             serde_json::json!([{"id": "repeat", "title": "重复关联", "entries": [{"shot_id": "S01"}, {"shot_id": "S01"}]}]),
-            "重复包含镜头",
+            "ID S01 重复",
         ),
         (
             serde_json::json!([{"id": "same", "title": "轨道一"}, {"id": "same", "title": "轨道二"}]),
@@ -379,6 +381,102 @@ fn invalid_custom_tracks_do_not_replace_saved_tracks() {
     let reopened = store.load(&saved.id).unwrap();
     assert_eq!(reopened.revision, saved.revision);
     assert_eq!(reopened.custom_tracks[0].id, "lighting");
+}
+
+#[test]
+fn custom_track_supports_multiple_frame_points_and_protects_their_offsets() {
+    let directory = TestDirectory::default();
+    let store = directory.store();
+    let initial = project(&store);
+    let change = serde_json::from_value(serde_json::json!({
+        "type": "set_custom_tracks",
+        "tracks": [{"id": "lighting", "title": "灯光", "entries": [
+            {"id": "range", "shot_id": "S01", "offset_frames": null},
+            {"id": "head", "shot_id": "S01", "offset_frames": 0},
+            {"id": "tail", "shot_id": "S01", "offset_frames": 95}
+        ]}]
+    }))
+    .unwrap();
+    let saved = apply(&store, &initial, change);
+    let mut draft = saved.draft.clone();
+    draft.shots.swap(0, 1);
+    let reordered = apply(&store, &saved, Change::EditDraft { draft });
+    let entries = &reordered.custom_tracks[0].entries;
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[2].id, "tail");
+    assert_eq!(entries[2].shot_id, "S01");
+    assert_eq!(entries[2].offset_frames, Some(95));
+
+    let mut shortened = reordered.draft.clone();
+    shortened.shots[1].duration_frames = 95;
+    assert!(matches!(
+        store.apply(
+            &reordered.id,
+            reordered.revision,
+            Change::EditDraft { draft: shortened }
+        ),
+        Err(StoreError::Invalid(message)) if message.contains("S01") && message.contains("tail")
+    ));
+    assert_eq!(
+        store.load(&reordered.id).unwrap().revision,
+        reordered.revision
+    );
+}
+
+#[test]
+fn attaching_custom_track_image_upserts_marker_and_rolls_back_bad_targets() {
+    let directory = TestDirectory::default();
+    let store = directory.store();
+    let initial = project(&store);
+    let mut current = apply(
+        &store,
+        &initial,
+        Change::SetCustomTracks {
+            tracks: vec![CustomTrack {
+                id: "lighting".into(),
+                title: "灯光".into(),
+                entries: Vec::new(),
+            }],
+        },
+    );
+    let attach = |asset_id: &str, track_id: &str, offset_frames: u32| Change::AddAsset {
+        asset: Asset {
+            id: asset_id.into(),
+            kind: AssetKind::Image,
+            name: format!("{asset_id}.png"),
+            filename: format!("{asset_id}.png"),
+            content_type: "image/png".into(),
+            duration_ms: None,
+        },
+        attach: Some(Attach::CustomTrackImage {
+            track_id: track_id.into(),
+            entry: CustomTrackEntry {
+                id: "marker".into(),
+                shot_id: "S01".into(),
+                label: " 点灯 ".into(),
+                offset_frames: Some(offset_frames),
+                image_asset_id: Some("request-supplied-id".into()),
+            },
+        }),
+    };
+
+    for (track, offset) in [("missing", 5), ("lighting", 96)] {
+        assert!(matches!(
+            store.apply(&current.id, current.revision, attach("bad", track, offset)),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+    assert!(store.load(&current.id).unwrap().assets.is_empty());
+
+    current = apply(&store, &current, attach("older", "lighting", 5));
+    current = apply(&store, &current, attach("newer", "lighting", 6));
+    let entries = &current.custom_tracks[0].entries;
+    assert_eq!(current.assets.len(), 2);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, "marker");
+    assert_eq!(entries[0].label, "点灯");
+    assert_eq!(entries[0].offset_frames, Some(6));
+    assert_eq!(entries[0].image_asset_id.as_deref(), Some("newer"));
 }
 
 #[test]

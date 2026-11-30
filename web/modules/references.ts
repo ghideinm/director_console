@@ -1,5 +1,5 @@
 import { mediaUrl, referenceImages } from './project.js';
-import type { Project, Shot } from './project.js';
+import type { Asset, Project, Shot } from './project.js';
 import { escapeHtml } from './view.js';
 
 export function referencesPanel(item: Project, shot: Shot, editable = true): string {
@@ -52,7 +52,10 @@ function moveImage(direction: number): void {
 }
 
 export function openReferencePreview(item: Project, shot: Shot, assetId: string): void {
-  const resources = referenceImages(item, shot);
+  openImagePreview(item, referenceImages(item, shot), assetId);
+}
+
+export function openImagePreview(item: Project, resources: Asset[], assetId: string): void {
   const selected = resources.findIndex((asset) => asset.id === assetId);
   if (selected < 0) return;
   gallery = resources.map((asset) => ({ name: asset.name, url: mediaUrl(item, asset.id) }));

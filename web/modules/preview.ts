@@ -19,8 +19,8 @@ export function previewView(project: Project, shot: Shot | undefined): string {
     </div><section class="timeline" aria-label="分镜时间轴"><div class="timeline-scroll"><div class="timeline-strip" id="timeline-strip">${clips}<div class="playhead" id="preview-playhead" aria-hidden="true"></div></div></div></section>`;
 }
 
-export function audioPanel(project: Project, shot: Shot): string {
-  const cues = project.audio.filter((item) => item.shot_id === shot.id);
+export function audioPanel(project: Project, shot: Shot, cueId?: string): string {
+  const cues = project.audio.filter((item) => item.shot_id === shot.id && (!cueId || item.id === cueId));
   return `<section class="inspector-section"><h3>临时音轨</h3>
     ${cues.length ? `<div class="asset-list">${cues.map((cue) => {
       const asset = assetById(project, cue.asset_id);

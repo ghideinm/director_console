@@ -1,11 +1,13 @@
-import { bindCustomTrackEditor, customTrackDialog, readCustomTrack } from './modules/custom-tracks.js';
+import { bindCustomTrackEditor } from './modules/custom-tracks.js';
 import { bindGenerationEditor, generationView, readGenerationBatch } from './modules/generation.js';
 import { overviewView, zoomOverview } from './modules/overview.js';
 import { audioPanel, Preview, previewView } from './modules/preview.js';
-import { projectUrl, sceneGroups, timedShots } from './modules/project.js';
-import type { Asset, AssetKind, Change, Draft, Entity, Project, ProjectSummary, Scene, Shot, Tab, Take, TakeStatus } from './modules/project.js';
-import { openReferencePreview, referencesPanel } from './modules/references.js';
+import { assetById, projectUrl, sceneGroups, timedShots } from './modules/project.js';
+import type { Asset, AssetKind, Change, CustomTrackEntry, Draft, Entity, Project, ProjectSummary, Scene, Shot, Tab, Take, TakeStatus } from './modules/project.js';
+import { openImagePreview, openReferencePreview, referencesPanel } from './modules/references.js';
 import { currentVideo, restoreVideo, reviewComment, reviewPanel, reviewView, seekVideo, videoPosition } from './modules/review.js';
+import { timelinePanel } from './modules/timeline-panel.js';
+import type { TimelineKind, TimelineTarget } from './modules/timeline-panel.js';
 import { escapeHtml, frameSeconds, shotDetails, statusClass, statuses } from './modules/view.js';
 
 const app = document.querySelector<HTMLDivElement>('#app')!;
@@ -25,6 +27,11 @@ let selectedTakeId: string | null = null;
 let selectedBatchId: string | null = null;
 let overviewZoom = 0;
 let overviewScroll = 0;
+let timelineTarget: TimelineTarget | null = null;
+let timelineDirty = false;
+let timelineTrigger: HTMLButtonElement | undefined;
+let releaseTimelinePreview: (() => void) | undefined;
+let timelineReturn: { shotId: string | null; takeId: string | null; zoom: number; scroll: number } | null = null;
 let busy = false;
 let notificationTimeout = 0;
 
@@ -63,7 +70,7 @@ async function request<T>(url: string, method = 'GET', body?: object): Promise<T
 }
 
 function notify(message: string, error = false): void {
-  const editorError = error && app.querySelector<HTMLElement>('#custom-track-dialog[open] [data-custom-track-error]');
+  const editorError = error && app.querySelector<HTMLElement>('.timeline-panel [data-timeline-error]');
   if (editorError) {
     editorError.textContent = message;
     editorError.hidden = false;
@@ -88,6 +95,7 @@ async function work(label: string, action: () => Promise<void>): Promise<void> {
     if (error instanceof HttpError && error.status === 409 && project) {
       try {
         setProject(await request<Project>(projectUrl(project.id)));
+        timelineDirty = false;
         notify('项目刚被另一个入口修改，已载入最新版。请核对后重新提交。', true);
       } catch (refreshError) {
         notify(`载入最新版失败：${String(refreshError)}`, true);
@@ -112,6 +120,8 @@ function setProject(item: Project): void {
     selectedBatchId = null;
     overviewZoom = 0;
     overviewScroll = 0;
+    timelineTarget = timelineReturn = null;
+    timelineDirty = false;
     tab = item.draft.shots.length ? 'overview' : 'draft';
   }
   item.generation_batches ??= [];
@@ -128,7 +138,7 @@ function setProject(item: Project): void {
   render();
 }
 
-function saveChange(change: Change, message = '已保存', focus?: { shotId?: string; batchId?: string | null; trackId?: string | null }): Promise<void> {
+function saveChange(change: Change, message = '已保存', focus?: { shotId?: string; batchId?: string | null; timeline?: TimelineTarget }): Promise<void> {
   const item = project!;
   return work('正在保存', async () => {
     const updated = await request<Project>(`${projectUrl(item.id)}/changes`, 'POST', {
@@ -137,11 +147,9 @@ function saveChange(change: Change, message = '已保存', focus?: { shotId?: st
     });
     if (focus?.shotId) selectedShotId = focus.shotId;
     if (focus?.batchId !== undefined) selectedBatchId = focus.batchId;
+    if (focus?.timeline) timelineTarget = focus.timeline;
+    if (tab === 'overview') timelineDirty = false;
     setProject(updated);
-    if (focus?.trackId !== undefined) {
-      const selector = focus.trackId ? `.overview-custom-label[data-id="${CSS.escape(focus.trackId)}"]` : '[data-action=custom-track-new]';
-      app.querySelector<HTMLElement>(selector)?.focus();
-    }
     notify(message);
   });
 }
@@ -163,7 +171,8 @@ function projectBar(): string {
     : tab === 'review' && hasSelection
       ? `<a class="button button-primary" href="${escapeHtml(`${projectUrl(project!.id)}/export`)}" download>导出选用素材</a>`
       : '';
-  return `<div class="project-bar"><nav class="tabs" aria-label="项目工作区">${tabButtons}</nav><div class="project-actions">${action}</div></div>`;
+  const back = timelineReturn && tab !== 'overview' ? '<button type="button" class="button" data-action="timeline-return">返回总览定位</button>' : '';
+  return `<div class="project-bar"><nav class="tabs" aria-label="项目工作区">${tabButtons}</nav><div class="project-actions">${back}${action}</div></div>`;
 }
 
 function shotList(): string {
@@ -201,50 +210,49 @@ function projectEditor(): string {
   </form>`;
 }
 
+function entityForm(collection: 'characters' | 'locations', item?: Entity): string {
+  const label = collection === 'characters' ? '人物' : '场景';
+  return `<form class="draft-row stack" data-form="${item ? 'entity' : 'new-entity'}" data-collection="${collection}" data-id="${escapeHtml(item?.id ?? '')}">
+    ${field(`${label}名称`, 'name', item?.name ?? '', { extra: 'required' })}
+    ${field('设定', 'description', item?.description ?? '', { textarea: 2 })}
+    <div class="actions"><button class="button button-small" type="submit">${item ? '保存' : '添加'}${label}</button></div>
+  </form>`;
+}
+
 function namedEditor(items: Entity[], collection: 'characters' | 'locations'): string {
   const label = collection === 'characters' ? '人物' : '场景';
   return `<details class="card draft-block" data-group="${collection}"><summary>${label}（${items.length}）</summary><div class="draft-rows">
-    ${items.map((item) => `<form class="draft-row stack" data-form="entity" data-collection="${collection}" data-id="${escapeHtml(item.id)}">
-      ${field(`${label}名称`, 'name', item.name, { extra: 'required' })}
-      ${field('设定', 'description', item.description, { textarea: 2 })}
-      <div class="actions"><button class="button button-small" type="submit">保存${label}</button></div>
-    </form>`).join('')}
-    <details class="draft-row append-editor"><summary>添加${label}</summary>
-      <form class="stack" data-form="new-entity" data-collection="${collection}">
-        ${field(`${label}名称`, 'name', '', { extra: 'required' })}
-        ${field('设定', 'description', '', { textarea: 2 })}
-        <div class="actions"><button class="button button-small" type="submit">添加${label}</button></div>
-      </form>
-    </details></div></details>`;
+    ${items.map((item) => entityForm(collection, item)).join('')}
+    <details class="draft-row append-editor"><summary>添加${label}</summary>${entityForm(collection)}</details></div></details>`;
 }
 
 function locationField(locations: Entity[], selected = ''): string {
   return `<label class="field">所属场景<select name="location_id" required>${locations.map((location) => `<option value="${escapeHtml(location.id)}" ${location.id === selected ? 'selected' : ''}>${escapeHtml(location.name)}</option>`).join('')}</select></label>`;
 }
 
-function sceneEditor(scenes: Scene[], locations: Entity[]): string {
-  return `<details class="card draft-block" data-group="scenes"><summary>场次（${scenes.length}）</summary><div class="draft-rows">
-    ${scenes.map((scene) => `<form class="draft-row stack" data-form="scene" data-id="${escapeHtml(scene.id)}">
-      ${field('场次名', 'title', scene.title, { extra: 'required' })}
-      ${locationField(locations, scene.location_id)}
-      ${field('发生的事', 'description', scene.description, { textarea: 2 })}
-      <div class="actions"><button class="button button-small" type="submit">保存场次</button><button class="button button-small" type="button" data-action="add-shot" data-scene="${escapeHtml(scene.id)}">在本场加镜头</button></div>
-    </form>`).join('')}
-    ${locations.length ? `<details class="draft-row append-editor"><summary>添加场次</summary>
-    <form class="stack" data-form="new-scene">
-      ${field('场次名', 'title', '', { extra: 'required' })}
-      ${locationField(locations)}
-      ${field('发生的事', 'description', '', { textarea: 2 })}
-      <div class="actions"><button class="button button-small" type="submit">添加场次</button></div>
-    </form></details>` : '<p class="empty-text">先添加一个场景，再建立场次。</p>'}</div></details>`;
+function sceneForm(locations: Entity[], scene?: Scene): string {
+  if (!locations.length) return '<p class="empty-text">先添加一个场景，再建立场次。</p>';
+  return `<form class="draft-row stack" data-form="${scene ? 'scene' : 'new-scene'}" data-id="${escapeHtml(scene?.id ?? '')}">
+    ${field('场次名', 'title', scene?.title ?? '', { extra: 'required' })}
+    ${locationField(locations, scene?.location_id)}
+    ${field('发生的事', 'description', scene?.description ?? '', { textarea: 2 })}
+    <div class="actions"><button class="button button-small" type="submit">${scene ? '保存场次' : '添加场次'}</button>
+    ${scene ? `<button class="button button-small" type="button" data-action="add-shot" data-scene="${escapeHtml(scene.id)}">在本场加镜头</button>` : ''}</div>
+  </form>`;
 }
 
-function shotEditor(shot: Shot, draft: Draft): string {
+function sceneEditor(scenes: Scene[], locations: Entity[]): string {
+  return `<details class="card draft-block" data-group="scenes"><summary>场次（${scenes.length}）</summary><div class="draft-rows">
+    ${scenes.map((scene) => sceneForm(locations, scene)).join('')}
+    ${locations.length ? `<details class="draft-row append-editor"><summary>添加场次</summary>${sceneForm(locations)}</details>` : sceneForm(locations)}</div></details>`;
+}
+
+function shotEditor(shot: Shot, draft: Draft, create = false): string {
   const index = draft.shots.indexOf(shot);
   const canMove = (offset: number) => !!draft.shots[index + offset];
-  return `<form class="card" data-form="shot" data-id="${escapeHtml(shot.id)}">
+  return `<form class="card" data-form="${create ? 'new-shot' : 'shot'}" data-id="${escapeHtml(shot.id)}">
     <div class="panel-heading"><div class="heading-detail"><span class="shot-code">${escapeHtml(shot.id)}</span><h2>镜头要求</h2></div>
-      <div class="actions"><button class="button button-small" type="button" data-action="move-shot" data-step="-1" ${canMove(-1) ? '' : 'disabled'}>前移</button><button class="button button-small" type="button" data-action="move-shot" data-step="1" ${canMove(1) ? '' : 'disabled'}>后移</button><button class="button button-small" type="button" data-action="add-shot" data-scene="${escapeHtml(shot.scene_id)}" data-after="${escapeHtml(shot.id)}">加一镜</button></div></div>
+      ${create ? '' : `<div class="actions"><button class="button button-small" type="button" data-action="move-shot" data-step="-1" ${canMove(-1) ? '' : 'disabled'}>前移</button><button class="button button-small" type="button" data-action="move-shot" data-step="1" ${canMove(1) ? '' : 'disabled'}>后移</button><button class="button button-small" type="button" data-action="add-shot" data-scene="${escapeHtml(shot.scene_id)}" data-after="${escapeHtml(shot.id)}">加一镜</button></div>`}</div>
     <div class="form-grid">
       ${field('镜头名', 'title', shot.title, { extra: 'required' })}
       ${field('时长（秒）', 'duration', shot.duration_frames / project!.fps, { kind: 'number', extra: 'required min="0.04" step="any"' })}
@@ -288,6 +296,9 @@ function inspectorBody(): string {
 
 function render(): void {
   const position = videoPosition();
+  releaseTimelinePreview?.();
+  releaseTimelinePreview = undefined;
+  const detailScroll = app.querySelector('.timeline-panel-body')?.scrollTop ?? 0;
   const formerOverview = app.querySelector<HTMLElement>('.overview');
   if (formerOverview && formerOverview.dataset.project === project?.id) {
     overviewScroll = formerOverview.querySelector('.overview-viewport')?.scrollLeft ?? 0;
@@ -304,9 +315,23 @@ function render(): void {
     return;
   }
   if (tab === 'overview') {
-    app.innerHTML = `${projectBar()}${overviewView(project, activeShot(), overviewZoom)}`;
+    const draft = project.draft;
+    const details = timelineTarget ? timelinePanel(project, timelineTarget, activeShot(), {
+      entity: entityForm,
+      scene: (scene) => sceneForm(draft.locations, scene),
+      shot: (shot) => shot ? shotEditor(shot, draft)
+        : draft.scenes.length ? shotEditor(blankShot(draft, timelineTarget?.context?.id ?? activeShot()?.scene_id ?? draft.scenes[0].id, project!.fps), draft, true)
+          : '<p class="empty-text">先添加场次，再建立分镜。</p>',
+    }) : '';
+    app.innerHTML = `${projectBar()}${overviewView(project, activeShot(), overviewZoom)}${details}`;
     const viewport = app.querySelector('.overview-viewport');
     if (viewport) viewport.scrollLeft = overviewScroll;
+    const inspector = app.querySelector<HTMLElement>('.timeline-panel');
+    if (inspector) {
+      releaseTimelinePreview = bindCustomTrackEditor(inspector, project);
+      bindGenerationEditor(inspector, project);
+      inspector.querySelector('.timeline-panel-body')!.scrollTop = detailScroll;
+    }
   } else if (tab === 'generation') {
     app.innerHTML = `${projectBar()}${generationView(project, selectedBatchId)}`;
     bindGenerationEditor(app, project);
@@ -374,6 +399,13 @@ function chooseFile(kind: AssetKind): void {
       if (kind === 'audio') data.append('offset_frames', String(offset));
       const { project: updated, asset } = await request<{ project: Project; asset: Asset }>(`${projectUrl(item.id)}/assets`, 'POST', data);
       if (kind === 'video') selectedTakeId = updated.draft.shots.find((entry) => entry.id === shot.id)?.takes.find((take) => take.asset_id === asset.id)?.id ?? null;
+      if (tab === 'overview' && timelineTarget) {
+        if (kind === 'audio') {
+          const cue = updated.audio.find((entry) => entry.asset_id === asset.id);
+          timelineTarget = { kind: 'audio', id: cue?.id, shotId: shot.id };
+        } else timelineTarget = { kind: kind === 'image' ? 'reference' : 'review', id: shot.id, entryId: kind === 'image' ? asset.id : selectedTakeId ?? undefined };
+        timelineDirty = false;
+      }
       setProject(updated);
       notify(kind === 'video' ? '视频已导入为新版本' : '素材已关联到镜头');
     });
@@ -382,6 +414,7 @@ function chooseFile(kind: AssetKind): void {
 }
 
 function moveShot(offset: number): void {
+  if (tab === 'overview' && !discardTimelineChanges()) return;
   const draft = structuredClone(project!.draft);
   const index = draft.shots.findIndex((shot) => shot.id === selectedShotId);
   const shot = draft.shots[index];
@@ -406,36 +439,131 @@ function nextId(items: { id: string }[], prefix: string): string {
   return candidate;
 }
 
+function blankShot(draft: Draft, sceneId: string, fps: number): Shot {
+  return { id: nextId(draft.shots, 'S'), scene_id: sceneId, title: '新镜头', action: '', camera: '', duration_frames: fps * 3,
+    character_ids: [], reference_requirements: [], reference_asset_ids: [], takes: [], selected_take_id: null };
+}
+
 function addShot(sceneId: string, after?: string): void {
+  if (tab === 'overview' && !discardTimelineChanges()) return;
   const draft = structuredClone(project!.draft);
   const previous = after ?? draft.shots.filter((shot) => shot.scene_id === sceneId).at(-1)?.id;
   const index = draft.shots.findIndex((shot) => shot.id === previous);
-  const id = nextId(draft.shots, 'S');
-  const shot: Shot = {
-    id, scene_id: sceneId, title: '新镜头', action: '', camera: '', duration_frames: project!.fps * 3,
-    character_ids: [], reference_requirements: [], reference_asset_ids: [], takes: [], selected_take_id: null,
-  };
+  const shot = blankShot(draft, sceneId, project!.fps);
   draft.shots.splice(index < 0 ? draft.shots.length : index + 1, 0, shot);
-  void saveChange({ type: 'edit_draft', draft }, '已添加镜头', { shotId: id });
+  void saveChange({ type: 'edit_draft', draft }, '已添加镜头', {
+    shotId: shot.id, timeline: tab === 'overview' ? { kind: 'shot', id: shot.id } : undefined,
+  });
 }
 
 function formValue(form: FormData, name: string): string { return String(form.get(name) ?? '').trim(); }
 
-function openCustomTrackEditor(trigger: HTMLButtonElement, trackId?: string): void {
-  if (!project || tab !== 'overview') return;
-  const track = project.custom_tracks.find((entry) => entry.id === trackId);
-  if (trackId && !track) return;
-  app.querySelector('#custom-track-dialog')?.remove();
-  const shotId = trigger.dataset.shotId;
-  app.insertAdjacentHTML('beforeend', customTrackDialog(project, track, shotId ?? selectedShotId ?? undefined));
-  const dialog = app.querySelector<HTMLDialogElement>('#custom-track-dialog')!;
-  bindCustomTrackEditor(dialog, project);
-  dialog.addEventListener('close', () => {
-    dialog.remove();
-    trigger.focus({ preventScroll: true });
-  }, { once: true });
-  dialog.showModal();
-  if (shotId) dialog.querySelector<HTMLInputElement>(`.custom-track-entry[data-shot-id="${CSS.escape(shotId)}"] [name=label]`)?.focus();
+function discardTimelineChanges(): boolean {
+  return !timelineDirty || window.confirm('放弃详情面板中尚未保存的修改？');
+}
+
+function openTimeline(target: TimelineTarget, trigger?: HTMLButtonElement): void {
+  if (!project || tab !== 'overview' || !discardTimelineChanges()) return;
+  if (trigger && !trigger.closest('.timeline-panel')) timelineTrigger = trigger;
+  timelineTarget = target;
+  timelineDirty = false;
+  const shotId = target.shotId ?? (['shot', 'reference', 'review'].includes(target.kind) ? target.id : undefined);
+  const shot = shots().find((item) => item.id === shotId);
+  if (shot) {
+    preview.frame = timedShots(project).find((part) => part.shot.id === shot.id)?.start ?? 0;
+    selectedShotId = shot.id;
+    selectedTakeId = target.kind === 'review' ? target.entryId ?? shot.takes.at(-1)?.id ?? null : null;
+  }
+  render();
+  const panel = app.querySelector<HTMLElement>('.timeline-panel')!;
+  panel.querySelector('.timeline-panel-body')!.scrollTop = 0;
+  panel.querySelector<HTMLElement>('#timeline-panel-title')?.focus({ preventScroll: true });
+  if (target.kind === 'batch' && target.shotId) {
+    const row = panel.querySelector<HTMLElement>(`.generation-segment[data-shot-id="${CSS.escape(target.shotId)}"]`);
+    const body = panel.querySelector<HTMLElement>('.timeline-panel-body')!;
+    if (row) body.scrollTop += row.getBoundingClientRect().top - body.getBoundingClientRect().top;
+  }
+}
+
+function closeTimeline(): void {
+  if (!discardTimelineChanges()) return;
+  timelineTarget = null;
+  timelineDirty = false;
+  render();
+  const trigger = timelineTrigger;
+  const same = trigger && [...app.querySelectorAll<HTMLButtonElement>('.overview button[data-action]')].find((button) =>
+    ['action', 'kind', 'id', 'itemId', 'shotId'].every((key) => button.dataset[key] === trigger.dataset[key]));
+  (same ?? app.querySelector<HTMLElement>('[data-action=timeline-add]'))?.focus({ preventScroll: true });
+  timelineTrigger = undefined;
+}
+
+function openFullTimelinePage(page: 'preview' | 'review'): void {
+  if (!discardTimelineChanges()) return;
+  timelineDirty = false;
+  timelineReturn = {
+    shotId: selectedShotId, takeId: selectedTakeId, zoom: overviewZoom,
+    scroll: app.querySelector('.overview-viewport')?.scrollLeft ?? 0,
+  };
+  if (page === 'preview' && project) {
+    const start = timedShots(project).find(({ shot }) => shot.id === selectedShotId)?.start ?? 0;
+    const cue = project.audio.find((item) => item.id === timelineTarget?.id);
+    preview.frame = start + (cue?.offset_frames ?? 0);
+  }
+  switchTab(page);
+}
+
+function saveCustomTimelineEntry(item: Project, form: HTMLFormElement, fields: FormData): void {
+  const track = item.custom_tracks.find((candidate) => candidate.id === form.dataset.trackId);
+  if (!track) return;
+  const offset = formValue(fields, 'offset_frames');
+  const entry: CustomTrackEntry = {
+    id: form.dataset.entryId || crypto.randomUUID(),
+    shot_id: formValue(fields, 'shot_id'),
+    label: formValue(fields, 'label'),
+    offset_frames: offset ? Number(offset) : null,
+    image_asset_id: formValue(fields, 'image_asset_id') || null,
+  };
+  const target: TimelineTarget = { kind: 'custom', id: track.id, entryId: entry.id, shotId: entry.shot_id };
+  const file = fields.get('file');
+  if (file instanceof File && file.name) {
+    void work('正在保存标注及图片…', async () => {
+      const upload = new FormData();
+      upload.append('expected_revision', String(item.revision));
+      upload.append('kind', 'image');
+      upload.append('custom_track_id', track.id);
+      upload.append('custom_entry', JSON.stringify(entry));
+      upload.append('file', file);
+      const { project: updated } = await request<{ project: Project }>(`${projectUrl(item.id)}/assets`, 'POST', upload);
+      timelineTarget = target;
+      timelineDirty = false;
+      selectedShotId = entry.shot_id;
+      setProject(updated);
+      notify('标注和图片已保存');
+    });
+    return;
+  }
+  const entries = track.entries.slice();
+  const index = entries.findIndex((old) => old.id === entry.id);
+  if (index < 0) entries.push(entry);
+  else entries[index] = entry;
+  void saveChange({ type: 'set_custom_tracks', tracks: item.custom_tracks.map((old) => old.id === track.id ? { ...track, entries } : old) },
+    '标注已保存', { timeline: target, shotId: entry.shot_id });
+}
+
+function removeCustomTimelineItem(trackId: string, entryId?: string): void {
+  if (!project) return;
+  const track = project.custom_tracks.find((item) => item.id === trackId);
+  if (!track) return;
+  if (entryId === undefined) {
+    if (!window.confirm(`删除轨道「${track.title}」及其标注？`)) return;
+    const tracks = project.custom_tracks.filter((item) => item.id !== trackId);
+    void saveChange({ type: 'set_custom_tracks', tracks }, '轨道已删除', { timeline: { kind: 'add' } });
+    return;
+  }
+  if (!window.confirm('移除这条标注？')) return;
+  const tracks = project.custom_tracks.map((item) =>
+    item.id === trackId ? { ...item, entries: item.entries.filter((entry) => entry.id !== entryId) } : item);
+  void saveChange({ type: 'set_custom_tracks', tracks }, '标注已移除', { timeline: { kind: 'custom', id: trackId } });
 }
 
 function submitEditor(form: HTMLFormElement): void {
@@ -445,13 +573,29 @@ function submitEditor(form: HTMLFormElement): void {
   const get = (key: string) => formValue(fields, key);
   const kind = form.dataset.form;
   if (kind === 'custom-track') {
-    const track = readCustomTrack(form);
-    if (!track) return;
+    const title = get('title');
+    if (!title) { notify('请输入轨道名称。', true); return; }
     const tracks = project.custom_tracks.slice();
-    const index = tracks.findIndex((entry) => entry.id === track.id);
+    const index = tracks.findIndex((entry) => entry.id === form.dataset.trackId);
+    const track = index < 0 ? { id: crypto.randomUUID(), title, entries: [] } : { ...tracks[index], title };
     if (index < 0) tracks.push(track);
     else tracks[index] = track;
-    void saveChange({ type: 'set_custom_tracks', tracks }, '轨道已保存', { trackId: track.id });
+    void saveChange({ type: 'set_custom_tracks', tracks }, '轨道已保存', { timeline: { kind: 'custom', id: track.id } });
+    return;
+  }
+  if (kind === 'custom-entry') {
+    saveCustomTimelineEntry(project, form, fields);
+    return;
+  }
+  if (kind === 'timeline-reference' && id) {
+    const entryId = get('asset_id');
+    if (entryId) void saveChange({ type: 'add_reference', shot_id: id, asset_id: entryId }, '参考图已关联',
+      { timeline: { kind: 'reference', id, entryId } });
+    return;
+  }
+  if (kind === 'timeline-cast-jump' && id) {
+    const shotId = get('shot_id');
+    if (shotId) openTimeline({ kind: 'cast', id, shotId });
     return;
   }
   if (kind === 'generation-batch') {
@@ -461,7 +605,8 @@ function submitEditor(form: HTMLFormElement): void {
     const index = batches.findIndex((entry) => entry.id === batch.id);
     if (index < 0) batches.push(batch);
     else batches[index] = batch;
-    void saveChange({ type: 'set_generation_batches', batches }, '生成批次已保存', { batchId: batch.id });
+    void saveChange({ type: 'set_generation_batches', batches }, '生成批次已保存',
+      { batchId: batch.id, timeline: tab === 'overview' ? { kind: 'batch', id: batch.id, shotId: timelineTarget?.shotId } : undefined });
     return;
   }
   if (kind === 'project') {
@@ -479,13 +624,17 @@ function submitEditor(form: HTMLFormElement): void {
     void saveChange({ type: 'move_audio', cue_id: id, offset_frames: Math.round(Number(get('offset')) * project.fps) }, '音频起点已保存');
     return;
   }
-  if (!hasDraft()) return;
   const draft = structuredClone(project.draft);
+  let focus: { shotId?: string; timeline?: TimelineTarget } | undefined;
   if (kind === 'outline') draft.outline = get('outline');
   else if (kind === 'entity' || kind === 'new-entity') {
     const collection = form.dataset.collection as 'characters' | 'locations';
     const properties = { name: get('name'), description: get('description') };
-    if (kind === 'new-entity') draft[collection].push({ id: nextId(draft[collection], collection === 'characters' ? 'C' : 'L'), ...properties });
+    if (kind === 'new-entity') {
+      const entity = { id: nextId(draft[collection], collection === 'characters' ? 'C' : 'L'), ...properties };
+      draft[collection].push(entity);
+      if (tab === 'overview') focus = { timeline: collection === 'characters' ? { kind: 'cast', id: entity.id } : { kind: 'scenes' } };
+    }
     else {
       const entity = draft[collection].find((item) => item.id === id);
       if (!entity) return;
@@ -493,28 +642,53 @@ function submitEditor(form: HTMLFormElement): void {
     }
   } else if (kind === 'scene' || kind === 'new-scene') {
     const properties = { title: get('title'), location_id: get('location_id'), description: get('description') };
-    if (kind === 'new-scene') draft.scenes.push({ id: nextId(draft.scenes, 'A'), ...properties });
+    if (kind === 'new-scene') {
+      const scene = { id: nextId(draft.scenes, 'A'), ...properties };
+      draft.scenes.push(scene);
+      if (tab === 'overview') focus = { timeline: { kind: 'scene', id: scene.id } };
+    }
     else {
       const scene = draft.scenes.find((item) => item.id === id);
       if (!scene) return;
       Object.assign(scene, properties);
     }
-  } else if (kind === 'shot') {
-    const shot = draft.shots.find((item) => item.id === id);
+  } else if (kind === 'shot' || kind === 'new-shot') {
+    const sceneId = get('scene_id');
+    const shot = kind === 'new-shot' ? blankShot(draft, sceneId, project.fps) : draft.shots.find((item) => item.id === id);
     if (!shot) return;
     Object.assign(shot, {
-      title: get('title'), action: get('action'), camera: get('camera'), scene_id: get('scene_id'),
+      title: get('title'), action: get('action'), camera: get('camera'), scene_id: sceneId,
       duration_frames: Math.max(1, Math.round(Number(get('duration')) * project.fps)),
       character_ids: fields.getAll('character_ids').map(String),
       reference_requirements: get('reference_requirements').split('\n').map((line) => line.trim()).filter(Boolean),
     });
+    if (kind === 'new-shot') {
+      const previous = draft.shots.filter((item) => item.scene_id === sceneId).at(-1);
+      const tail = previous ? draft.shots.indexOf(previous) : -1;
+      draft.shots.splice(tail < 0 ? draft.shots.length : tail + 1, 0, shot);
+      focus = { shotId: shot.id, timeline: { kind: 'shot', id: shot.id } };
+    }
+  } else if (kind === 'timeline-cast' && id) {
+    const shot = draft.shots.find((item) => item.id === form.dataset.shotId);
+    if (!shot) return;
+    if (!fields.has('appears')) shot.character_ids = shot.character_ids.filter((person) => person !== id);
+    else if (!shot.character_ids.includes(id)) shot.character_ids.push(id);
   } else return;
-  void saveChange({ type: 'edit_draft', draft });
+  void saveChange({ type: 'edit_draft', draft }, '已保存', focus);
 }
 
 function switchTab(next: Tab): void {
   if (tab === next) return;
+  if (tab === 'overview' && !discardTimelineChanges()) return;
+  timelineDirty = false;
   preview.pause();
+  if (next === 'overview' && timelineReturn) {
+    selectedShotId = timelineReturn.shotId;
+    selectedTakeId = timelineReturn.takeId;
+    overviewZoom = timelineReturn.zoom;
+    overviewScroll = timelineReturn.scroll;
+    timelineReturn = null;
+  }
   tab = next;
   render();
 }
@@ -526,6 +700,7 @@ function togglePreview(): void {
 
 document.addEventListener('click', (event) => {
   if (busy || !(event.target instanceof Element)) return;
+  if (event.target.closest('.timeline-panel button[data-generation-action]:not(:disabled)')) markTimelineDirty();
   const button = event.target.closest<HTMLButtonElement>('button[data-action]');
   if (!button || button.disabled) return;
   const action = button.dataset.action;
@@ -538,6 +713,10 @@ document.addEventListener('click', (event) => {
     case 'tab': switchTab(button.dataset.tab as Tab); break;
     case 'shot':
       if (id) {
+        if (tab === 'overview' && timelineTarget) {
+          openTimeline({ kind: 'shot', id }, button);
+          break;
+        }
         selection(id);
         if (tab === 'overview') app.querySelector<HTMLElement>('.overview-clip[aria-current=true]')?.focus({ preventScroll: true });
       }
@@ -545,17 +724,43 @@ document.addEventListener('click', (event) => {
     case 'overview-zoom-in': overviewZoom = zoomOverview(app, overviewZoom, overviewZoom + 1); break;
     case 'overview-zoom-out': overviewZoom = zoomOverview(app, overviewZoom, overviewZoom - 1); break;
     case 'overview-zoom-fit': overviewZoom = zoomOverview(app, overviewZoom, 0); break;
-    case 'custom-track-new': openCustomTrackEditor(button); break;
-    case 'custom-track-edit': if (id) openCustomTrackEditor(button, id); break;
-    case 'custom-track-close': button.closest('dialog')?.close(); break;
-    case 'custom-track-delete': {
-      const track = project?.custom_tracks.find((entry) => entry.id === id);
-      if (track && project && window.confirm(`删除轨道「${track.title}」及其标注？`)) {
-        const tracks = project.custom_tracks.filter((entry) => entry.id !== track.id);
-        void saveChange({ type: 'set_custom_tracks', tracks }, '轨道已删除', { trackId: null });
-      }
+    case 'timeline-open':
+      openTimeline({ kind: button.dataset.kind as TimelineKind, id, shotId: button.dataset.shotId, entryId: button.dataset.itemId }, button);
+      break;
+    case 'timeline-add': openTimeline({ kind: 'add', context: timelineTarget?.kind === 'add' ? timelineTarget.context : timelineTarget ?? undefined }, button); break;
+    case 'timeline-create': {
+      const kind = button.dataset.kind as TimelineKind;
+      const shotId = button.dataset.shotId ?? selectedShotId ?? undefined;
+      const owner = kind === 'reference' || kind === 'review' ? shotId : undefined;
+      const context = kind === 'shot' && id ? { kind: 'scene' as const, id } : undefined;
+      openTimeline({ kind, id: owner, shotId, context });
       break;
     }
+    case 'timeline-close': closeTimeline(); break;
+    case 'timeline-cancel':
+      if (timelineTarget) {
+        timelineDirty = false;
+        openTimeline(timelineTarget);
+      }
+      break;
+    case 'timeline-custom-entry-add':
+      if (id ?? timelineTarget?.id) openTimeline({ kind: 'custom', id: id ?? timelineTarget?.id, entryId: '', shotId: button.dataset.shotId });
+      break;
+    case 'timeline-custom-delete': if (id ?? timelineTarget?.id) removeCustomTimelineItem((id ?? timelineTarget?.id)!); break;
+    case 'timeline-entry-delete': {
+      const trackId = id ?? timelineTarget?.id;
+      const entryId = button.dataset.itemId ?? timelineTarget?.entryId;
+      if (trackId && entryId) removeCustomTimelineItem(trackId, entryId);
+      break;
+    }
+    case 'timeline-preview-image': {
+      const asset = project && button.dataset.asset ? assetById(project, button.dataset.asset) : undefined;
+      if (project && asset?.kind === 'image') openImagePreview(project, [asset], asset.id);
+      break;
+    }
+    case 'timeline-full-preview': openFullTimelinePage('preview'); break;
+    case 'timeline-full-review': openFullTimelinePage('review'); break;
+    case 'timeline-return': switchTab('overview'); break;
     case 'generation-new': selectedBatchId = ''; render(); break;
     case 'generation-select':
       if (id) {
@@ -567,17 +772,20 @@ document.addEventListener('click', (event) => {
     case 'generation-delete':
       if (id && project) {
         const batches = project.generation_batches.filter((batch) => batch.id !== id);
-        void saveChange({ type: 'set_generation_batches', batches }, '生成批次已移除', { batchId: null });
+        void saveChange({ type: 'set_generation_batches', batches }, '生成批次已移除',
+          { batchId: null, timeline: tab === 'overview' ? { kind: 'add' } : undefined });
       }
       break;
     case 'overview-edit':
     case 'overview-review':
       if (id) {
-        tab = action === 'overview-edit' ? 'draft' : 'review';
-        selection(id, button.dataset.take ?? null);
+        openTimeline({ kind: action === 'overview-edit' ? 'shot' : 'review', id, entryId: button.dataset.take }, button);
       }
       break;
-    case 'take': selectedTakeId = id ?? null; render(); break;
+    case 'take':
+      if (tab === 'overview' && shot && timelineTarget?.kind === 'review') openTimeline({ kind: 'review', id: shot.id, entryId: id });
+      else { selectedTakeId = id ?? null; render(); }
+      break;
     case 'generate-draft': void generateDraft(); break;
     case 'move-shot': moveShot(Number(button.dataset.step)); break;
     case 'add-shot': if (button.dataset.scene) addShot(button.dataset.scene, button.dataset.after); break;
@@ -586,7 +794,7 @@ document.addEventListener('click', (event) => {
       const assetId = button.dataset.asset;
       const owner = shots().find((item) => item.id === id);
       if (!project || !owner || !assetId) break;
-      if (owner.id !== selectedShotId) {
+      if (owner.id !== selectedShotId && !timelineTarget) {
         selection(owner.id);
         app.querySelector<HTMLElement>(`.overview-reference[data-id="${CSS.escape(owner.id)}"]`)?.focus({ preventScroll: true });
       }
@@ -597,7 +805,10 @@ document.addEventListener('click', (event) => {
     }
     case 'upload': chooseFile(button.dataset.kind as AssetKind); break;
     case 'remove-reference': if (id && shot) void saveChange({ type: 'remove_reference', shot_id: shot.id, asset_id: id }); break;
-    case 'remove-audio': if (id) void saveChange({ type: 'remove_audio', cue_id: id }, '音频已移除'); break;
+    case 'remove-audio':
+      if (id) void saveChange({ type: 'remove_audio', cue_id: id }, '音频已移除',
+        { timeline: tab === 'overview' ? { kind: 'audio', shotId: shot?.id } : undefined });
+      break;
     case 'take-status': if (shot && take) void saveChange({ type: 'set_take_status', shot_id: shot.id, take_id: take.id, status: button.dataset.status as TakeStatus }); break;
     case 'select-take': if (shot && take) void saveChange({ type: 'select_take', shot_id: shot.id, take_id: take.id }, '已选用此版本'); break;
     case 'seek-video': seekVideo(Number(button.dataset.ms)); break;
@@ -625,7 +836,16 @@ document.addEventListener('submit', (event) => {
   } else submitEditor(form);
 });
 
+function markTimelineDirty(): void {
+  timelineDirty = true;
+  const error = app.querySelector<HTMLElement>('[data-timeline-error]');
+  if (error) error.hidden = true;
+  const cancel = app.querySelector<HTMLButtonElement>('[data-action=timeline-cancel]');
+  if (cancel) cancel.hidden = false;
+}
+
 document.addEventListener('input', (event) => {
+  if (event.target instanceof Element && event.target.closest('.timeline-panel form:not([data-form=timeline-cast-jump])')) markTimelineDirty();
   if (!(event.target instanceof HTMLInputElement)) return;
   if (event.target.id === 'preview-seek') preview.seek(event.target.valueAsNumber);
   if (event.target.id === 'overview-zoom-range' && !busy) overviewZoom = zoomOverview(app, overviewZoom, event.target.valueAsNumber);
@@ -639,15 +859,37 @@ app.addEventListener('wheel', (event) => {
 
 app.addEventListener('change', (event) => {
   if (busy || !(event.target instanceof HTMLSelectElement) || event.target.id !== 'overview-shot-jump') return;
-  selection(event.target.value);
+  if (timelineTarget) {
+    openTimeline({ kind: 'shot', id: event.target.value });
+    if (timelineDirty) event.target.value = selectedShotId ?? '';
+  } else selection(event.target.value);
   const clip = app.querySelector<HTMLElement>('.overview-clip[aria-current=true]');
   clip?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   app.querySelector<HTMLElement>('#overview-shot-jump')?.focus({ preventScroll: true });
 });
 
+app.addEventListener('click', (event) => {
+  if (busy || !project || !(event.target instanceof Element)) return;
+  const ruler = event.target.closest('[data-timeline-ruler]');
+  if (!ruler) return;
+  const { left, width } = ruler.getBoundingClientRect();
+  const timing = timedShots(project);
+  const end = timing.at(-1)?.end ?? 0;
+  const frame = Math.max(0, Math.min(end - 1, Math.floor((event.clientX - left) / width * end)));
+  const shot = timing.find((entry) => entry.end > frame)?.shot;
+  if (!shot) return;
+  if (timelineTarget) openTimeline({ kind: 'shot', id: shot.id });
+  else selection(shot.id);
+  if (!timelineDirty) preview.frame = frame;
+});
+
 picker.addEventListener('change', (event) => {
   if (!(event.target instanceof HTMLSelectElement) || busy) return;
   const id = event.target.value;
+  if (tab === 'overview' && !discardTimelineChanges()) {
+    event.target.value = project?.id ?? '';
+    return;
+  }
   void work('正在打开项目', async () => {
     setProject(await request<Project>(projectUrl(id)));
   });
@@ -655,6 +897,10 @@ picker.addEventListener('change', (event) => {
 
 document.addEventListener('keydown', (event) => {
   if (busy || !project || tab === 'generation' || document.querySelector('dialog[open]') || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+  if (tab === 'overview' && timelineTarget) {
+    if (event.key === 'Escape') closeTimeline();
+    return;
+  }
   if (event.target instanceof Element && event.target.closest('button,input,select,textarea,a,video,summary')) return;
   if (tab === 'preview' && event.code === 'Space' && shots().length) {
     event.preventDefault();

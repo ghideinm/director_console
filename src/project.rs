@@ -207,10 +207,35 @@ pub struct CustomTrack {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(from = "CustomTrackEntryFields")]
 pub struct CustomTrackEntry {
+    pub id: String,
     pub shot_id: String,
-    #[serde(default)]
     pub label: String,
+    pub offset_frames: Option<u32>,
+    pub image_asset_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CustomTrackEntryFields {
+    id: Option<String>,
+    shot_id: String,
+    #[serde(default)]
+    label: String,
+    offset_frames: Option<u32>,
+    image_asset_id: Option<String>,
+}
+
+impl From<CustomTrackEntryFields> for CustomTrackEntry {
+    fn from(fields: CustomTrackEntryFields) -> Self {
+        Self {
+            id: fields.id.unwrap_or_else(|| fields.shot_id.clone()),
+            shot_id: fields.shot_id,
+            label: fields.label,
+            offset_frames: fields.offset_frames,
+            image_asset_id: fields.image_asset_id,
+        }
+    }
 }
 
 impl FrameHandoff {
@@ -249,9 +274,20 @@ pub struct Comment {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Attach {
-    Reference { shot_id: String },
-    Audio { shot_id: String, offset_frames: u32 },
-    Take { shot_id: String },
+    Reference {
+        shot_id: String,
+    },
+    Audio {
+        shot_id: String,
+        offset_frames: u32,
+    },
+    Take {
+        shot_id: String,
+    },
+    CustomTrackImage {
+        track_id: String,
+        entry: CustomTrackEntry,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -623,34 +659,74 @@ impl Project {
 
     fn set_custom_tracks(&mut self, mut tracks: Vec<CustomTrack>) -> Result<()> {
         collect_ids(tracks.iter().map(|track| &track.id), "自定义轨道")?;
-        let shot_ids: HashSet<_> = self
+        let lengths: HashMap<_, _> = self
             .draft
             .shots
             .iter()
-            .map(|shot| shot.id.as_str())
+            .map(|shot| (shot.id.as_str(), shot.duration_frames))
             .collect();
         for track in &mut tracks {
             nonempty(&track.title, "自定义轨道名称")?;
             track.title = track.title.trim().to_owned();
-            let mut entries = HashSet::new();
+            collect_ids(track.entries.iter().map(|entry| &entry.id), "自定义标记")?;
             for entry in &mut track.entries {
-                let shot_id = entry.shot_id.as_str();
-                if !shot_ids.contains(shot_id) {
-                    return Err(invalid(format!(
-                        "自定义轨道 {} 的镜头 {shot_id} 不存在",
-                        track.title
-                    )));
-                }
-                if !entries.insert(shot_id) {
-                    return Err(invalid(format!(
-                        "自定义轨道 {} 重复包含镜头 {shot_id}",
-                        track.title
-                    )));
-                }
-                entry.label = entry.label.trim().to_owned();
+                let duration = lengths.get(entry.shot_id.as_str()).copied();
+                self.normalize_custom_entry(entry, &track.title, duration)?;
             }
         }
         self.custom_tracks = tracks;
+        Ok(())
+    }
+
+    fn normalize_custom_entry(
+        &self,
+        entry: &mut CustomTrackEntry,
+        track_title: &str,
+        duration: Option<u32>,
+    ) -> Result<()> {
+        let shot_id = &entry.shot_id;
+        let duration = duration
+            .ok_or_else(|| invalid(format!("自定义轨道 {track_title} 的镜头 {shot_id} 不存在")))?;
+        if entry.offset_frames.is_some_and(|offset| offset >= duration) {
+            return Err(invalid(format!(
+                "自定义轨道 {track_title} 的标记 {} 超出镜头 {shot_id} 的时长",
+                entry.id
+            )));
+        }
+        if let Some(id) = &entry.image_asset_id {
+            self.asset(id, AssetKind::Image)?;
+        }
+        entry.label = entry.label.trim().to_owned();
+        Ok(())
+    }
+
+    fn attach_custom_track_image(
+        &mut self,
+        track_id: &str,
+        mut entry: CustomTrackEntry,
+        asset_id: String,
+    ) -> Result<()> {
+        let index = self
+            .custom_tracks
+            .iter()
+            .position(|track| track.id == track_id)
+            .ok_or_else(|| invalid(format!("自定义轨道 {track_id} 不存在")))?;
+        let track = &self.custom_tracks[index];
+        let duration = self
+            .draft
+            .shots
+            .iter()
+            .find(|shot| shot.id == entry.shot_id)
+            .map(|shot| shot.duration_frames);
+        collect_ids(std::iter::once(&entry.id), "自定义标记")?;
+        entry.image_asset_id = Some(asset_id);
+        self.normalize_custom_entry(&mut entry, &track.title, duration)?;
+        let entries = &mut self.custom_tracks[index].entries;
+        if let Some(existing) = entries.iter_mut().find(|existing| existing.id == entry.id) {
+            *existing = entry;
+        } else {
+            entries.push(entry);
+        }
         Ok(())
     }
 
@@ -700,6 +776,19 @@ impl Project {
             }
         }
 
+        for track in &self.custom_tracks {
+            for entry in &track.entries {
+                if let (Some(&duration), Some(offset)) =
+                    (new_lengths.get(entry.shot_id.as_str()), entry.offset_frames)
+                    && offset >= duration
+                {
+                    return Err(invalid(format!(
+                        "自定义轨道 {} 的标记 {} 会超出缩短后的镜头 {}，请先移动标记",
+                        track.title, entry.id, entry.shot_id
+                    )));
+                }
+            }
+        }
         for track in &mut self.custom_tracks {
             track
                 .entries
@@ -741,6 +830,9 @@ impl Project {
                 offset_frames,
             }) => self.add_audio(shot_id, id, offset_frames),
             Some(Attach::Take { shot_id }) => self.add_take(&shot_id, id),
+            Some(Attach::CustomTrackImage { track_id, entry }) => {
+                self.attach_custom_track_image(&track_id, entry, id)
+            }
         }
     }
 

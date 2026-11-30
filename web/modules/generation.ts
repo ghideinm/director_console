@@ -64,7 +64,7 @@ function handoffRows(project: Project, segments: SegmentFields[], remembered: Ma
   }).join('');
 }
 
-function generationForm(project: Project, batch: GenerationBatch | undefined): string {
+export function generationForm(project: Project, batch: GenerationBatch | undefined): string {
   const id = escapeHtml(batch?.id ?? '');
   const mode = batch?.mode ?? 'shared_clip';
   const segments = (batch?.segments ?? []).map((segment) => ({ ...segment, from_frame: String(segment.from_frame), to_frame: String(segment.to_frame) }));

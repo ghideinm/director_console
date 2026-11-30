@@ -10,7 +10,9 @@ use uuid::Uuid;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
-use crate::project::{Asset, AssetKind, Attach, Change, Project, Store, StoreError};
+use crate::project::{
+    Asset, AssetKind, Attach, Change, CustomTrackEntry, Project, Store, StoreError,
+};
 
 pub const MAX_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -55,7 +57,22 @@ impl Intake {
             kind,
             shot_id,
             offset_frames,
+            custom_track_entry,
         } = options;
+        let attach = match custom_track_entry {
+            Some((track_id, entry)) if kind == AssetKind::Image && shot_id.is_none() => {
+                Some(Attach::CustomTrackImage { track_id, entry })
+            }
+            Some(_) => return Err(StoreError::Invalid("自定义标记只能单独导入图片".into())),
+            None => shot_id.map(|shot_id| match kind {
+                AssetKind::Image => Attach::Reference { shot_id },
+                AssetKind::Audio => Attach::Audio {
+                    shot_id,
+                    offset_frames,
+                },
+                AssetKind::Video => Attach::Take { shot_id },
+            }),
+        };
         let source = self.source();
         let size = fs::metadata(&source).context("无法读取暂存素材")?.len();
         if size == 0 || size > MAX_UPLOAD_BYTES {
@@ -76,14 +93,6 @@ impl Intake {
             content_type: content_type.to_owned(),
             duration_ms,
         };
-        let attach = shot_id.map(|shot_id| match kind {
-            AssetKind::Image => Attach::Reference { shot_id },
-            AssetKind::Audio => Attach::Audio {
-                shot_id,
-                offset_frames,
-            },
-            AssetKind::Video => Attach::Take { shot_id },
-        });
         let target = self.destination.join(&asset.filename);
         fs::rename(&source, &target).context("无法保存素材")?;
         let result = store.apply(
@@ -109,6 +118,7 @@ pub struct ImportOptions {
     pub kind: AssetKind,
     pub shot_id: Option<String>,
     pub offset_frames: u32,
+    pub custom_track_entry: Option<(String, CustomTrackEntry)>,
 }
 
 fn file_format(name: &str, kind: AssetKind) -> Result<(String, &'static str), StoreError> {

@@ -1,89 +1,100 @@
-import type { CustomTrack, CustomTrackEntry, Project, Shot } from './project.js';
+import { mediaUrl } from './project.js';
+import type { CustomTrack, CustomTrackEntry, Project } from './project.js';
 import { escapeHtml } from './view.js';
 
-function shotOptions(shots: Shot[], selected?: string): string {
-  return shots.map((shot) => `<option value="${escapeHtml(shot.id)}" ${shot.id === selected ? 'selected' : ''}>${escapeHtml(`${shot.id} · ${shot.title}`)}</option>`).join('');
+function entryEditor(project: Project, track: CustomTrack, entry?: CustomTrackEntry, activeShotId?: string): string {
+  const trackId = escapeHtml(track.id);
+  const entryId = escapeHtml(entry?.id ?? '');
+  const selectedId = entry?.shot_id ?? activeShotId;
+  const shot = project.draft.shots.find((item) => item.id === selectedId) ?? project.draft.shots[0];
+  const pictures = project.assets.filter((asset) => asset.kind === 'image');
+  const image = pictures.find((asset) => asset.id === entry?.image_asset_id);
+  return `<form class="stack card" data-form="custom-entry" data-track-id="${trackId}" data-entry-id="${entryId}">
+    <div class="panel-heading"><h3>${entry ? '编辑标注' : '添加标注'}</h3><button type="button" class="button button-small"
+      data-action="timeline-open" data-kind="custom" data-id="${trackId}">返回轨道</button></div>
+    <label class="field">镜头<select name="shot_id" required>${project.draft.shots.map((item) =>
+      `<option value="${escapeHtml(item.id)}" ${item.id === shot?.id ? 'selected' : ''}>${escapeHtml(item.id)} · ${escapeHtml(item.title)}</option>`).join('')}</select></label>
+    <label class="field">镜内帧<input type="number" name="offset_frames" min="0" max="${(shot?.duration_frames ?? 1) - 1}" step="1"
+      value="${entry?.offset_frames ?? ''}" placeholder="留空表示整镜"><span class="meta">从镜头起始帧 0 开始计数。</span></label>
+    <label class="field">文字标注<textarea name="label" rows="2">${escapeHtml(entry?.label ?? '')}</textarea></label>
+    <label class="field">使用项目图片<select name="image_asset_id"><option value="">无配图</option>${pictures.map((asset) =>
+      `<option value="${escapeHtml(asset.id)}" ${asset.id === image?.id ? 'selected' : ''}>${escapeHtml(asset.name)}</option>`).join('')}</select></label>
+    <label class="field">或选择本地图片<input name="file" type="file" accept="image/jpeg,image/png,image/webp"></label>
+    <button type="button" class="button button-small" data-custom-clear-file hidden>清除所选文件</button>
+    <div class="custom-entry-preview" ${image ? '' : 'hidden'}>
+      <button class="timeline-image-preview" type="button" data-action="timeline-preview-image" data-asset="${escapeHtml(image?.id ?? '')}" aria-label="查看原图">
+        <img ${image ? `src="${escapeHtml(mediaUrl(project, image.id))}"` : ''} alt="${escapeHtml(image?.name ?? '')}">
+      </button>
+    </div>
+    <div class="actions">${entry ? `<button type="button" class="button button-quiet" data-action="timeline-entry-delete"
+      data-id="${trackId}" data-item-id="${entryId}">移除标注</button>` : ''}
+      <button type="submit" class="button button-primary" ${shot ? '' : 'disabled'}>保存标注</button></div>
+  </form>`;
 }
 
-function entryRow(entry: CustomTrackEntry, shot: Shot): string {
-  const id = escapeHtml(shot.id);
-  return `<li class="custom-track-entry" data-shot-id="${id}">
-    <label class="field"><span class="custom-track-shot"><span class="shot-code">${id}</span> ${escapeHtml(shot.title)}</span>
-      <input name="label" value="${escapeHtml(entry.label)}" aria-label="${id} 标注" placeholder="填写标注（可选）"></label>
-    <button type="button" class="button button-quiet button-small" data-custom-action="remove-shot" aria-label="移除 ${id} 的标注">移除</button>
-  </li>`;
-}
-
-export function customTrackDialog(project: Project, track?: CustomTrack, activeShotId?: string): string {
-  const byShot = new Map(project.draft.shots.map((shot) => [shot.id, shot]));
+export function customTrackEditor(project: Project, track?: CustomTrack, entryId?: string, activeShotId?: string): string {
+  if (track && entryId !== undefined) {
+    return entryEditor(project, track, track.entries.find((item) => item.id === entryId), activeShotId);
+  }
+  const id = escapeHtml(track?.id ?? '');
   const entries = track?.entries ?? [];
-  const marked = new Set(entries.map((entry) => entry.shot_id));
-  const choices = project.draft.shots.filter((shot) => !marked.has(shot.id));
-  const disabled = choices.length ? '' : 'disabled';
-  const title = track ? '编辑轨道' : '添加轨道';
-  return `<dialog id="custom-track-dialog" class="custom-track-dialog" aria-labelledby="custom-track-dialog-title">
-    <form class="stack" data-form="custom-track" data-track-id="${escapeHtml(track?.id ?? '')}">
-      <div class="panel-heading"><h2 id="custom-track-dialog-title">${title}</h2>
-        <button type="button" class="button button-icon" data-action="custom-track-close" aria-label="关闭">×</button></div>
-      <label class="field">轨道名称<input name="title" value="${escapeHtml(track?.title ?? '')}" placeholder="例如灯光、道具" required autofocus></label>
-      <div class="custom-track-add"><label class="field">选择镜头<select name="add_shot" ${disabled}>${shotOptions(choices, activeShotId)}</select></label>
-        <button type="button" class="button" data-custom-action="add-shot" ${disabled}>加入轨道</button></div>
-      <ul class="custom-track-entries">${entries.flatMap((entry) => {
-        const shot = byShot.get(entry.shot_id);
-        return shot ? [entryRow(entry, shot)] : [];
-      }).join('')}</ul>
-      <p class="custom-track-error" data-custom-track-error role="alert" hidden></p>
-      <div class="actions custom-track-actions">${track ? `<button type="button" class="button button-quiet custom-track-delete" data-action="custom-track-delete" data-id="${escapeHtml(track.id)}">删除轨道</button>` : ''}
-        <button type="button" class="button" data-action="custom-track-close">取消</button>
-        <button type="submit" class="button button-primary">保存轨道</button></div>
-    </form></dialog>`;
+  const actions = track ? `<div class="actions">
+    <button type="button" class="button button-primary" data-action="timeline-custom-entry-add" data-id="${id}"
+      ${project.draft.shots.length ? '' : 'disabled'}>添加标注</button>
+    <button type="button" class="button button-quiet" data-action="timeline-custom-delete" data-id="${id}">删除轨道</button>
+  </div>` : '';
+  return `<form class="card stack" data-form="custom-track" data-track-id="${id}">
+    <label class="field">轨道名称<input name="title" value="${escapeHtml(track?.title ?? '')}" placeholder="例如灯光、道具" required></label>
+    <div class="actions"><button type="submit" class="button ${track ? '' : 'button-primary'}">保存轨道</button></div>
+  </form>${actions}${track ? `<h3>轨道标注</h3>${entries.length ? `<ul class="timeline-panel-list timeline-track-entries">${entries.map((item) => `<li>
+    <button class="button" type="button" data-action="timeline-open" data-kind="custom" data-id="${id}" data-item-id="${escapeHtml(item.id)}" data-shot-id="${escapeHtml(item.shot_id)}">
+    ${escapeHtml(item.shot_id)} · ${item.offset_frames == null ? '整镜' : `第 ${item.offset_frames} 帧`}${item.label ? ` · ${escapeHtml(item.label)}` : ''}</button></li>`).join('')}</ul>`
+    : '<p class="empty-text">暂无标注</p>'}` : ''}`;
 }
 
-export function bindCustomTrackEditor(dialog: HTMLElement, project: Project): void {
-  const list = dialog.querySelector<HTMLElement>('.custom-track-entries')!;
-  const choice = dialog.querySelector<HTMLSelectElement>('[name=add_shot]')!;
-  const add = dialog.querySelector<HTMLButtonElement>('[data-custom-action=add-shot]')!;
-  const error = dialog.querySelector<HTMLElement>('[data-custom-track-error]')!;
+export function bindCustomTrackEditor(root: HTMLElement, project: Project): (() => void) | undefined {
+  const form = root.querySelector<HTMLFormElement>('form[data-form=custom-entry]');
+  if (!form) return;
+  const shots = form.querySelector<HTMLSelectElement>('[name=shot_id]')!;
+  const point = form.querySelector<HTMLInputElement>('[name=offset_frames]')!;
+  const assets = form.querySelector<HTMLSelectElement>('[name=image_asset_id]')!;
+  const file = form.querySelector<HTMLInputElement>('[name=file]')!;
+  const clear = form.querySelector<HTMLButtonElement>('[data-custom-clear-file]')!;
+  const preview = form.querySelector<HTMLElement>('.custom-entry-preview')!;
+  const button = preview.querySelector('button')!;
+  const image = preview.querySelector('img')!;
+  let objectUrl: string | undefined;
+  const release = () => {
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+    objectUrl = undefined;
+  };
 
-  function refreshChoices(preferred?: string): void {
-    const marked = new Set(Array.from(list.querySelectorAll<HTMLElement>('.custom-track-entry'), (row) => row.dataset.shotId));
-    const remaining = project.draft.shots.filter((shot) => !marked.has(shot.id));
-    choice.innerHTML = shotOptions(remaining, preferred);
-    add.disabled = choice.disabled = !remaining.length;
-    error.hidden = true;
-  }
-
-  dialog.addEventListener('input', () => { error.hidden = true; });
-  add.addEventListener('click', () => {
-    const shot = project.draft.shots.find((item) => item.id === choice.value);
-    if (!shot) return;
-    list.insertAdjacentHTML('beforeend', entryRow({ shot_id: shot.id, label: '' }, shot));
-    refreshChoices();
-    list.lastElementChild?.querySelector<HTMLInputElement>('[name=label]')?.focus();
+  shots.addEventListener('change', () => {
+    const shot = project.draft.shots.find((item) => item.id === shots.value);
+    if (shot) point.max = String(shot.duration_frames - 1);
   });
-  list.addEventListener('click', (event) => {
-    if (!(event.target instanceof Element)) return;
-    const row = event.target.closest('[data-custom-action=remove-shot]')?.closest<HTMLElement>('.custom-track-entry');
-    if (!row) return;
-    const id = row.dataset.shotId;
-    row.remove();
-    refreshChoices(id);
-    choice.focus();
+  const show = () => {
+    release();
+    const selected = file.files?.[0];
+    const asset = project.assets.find((item) => item.id === assets.value);
+    if (selected) objectUrl = URL.createObjectURL(selected);
+    const src = objectUrl ?? (asset ? mediaUrl(project, asset.id) : undefined);
+    preview.hidden = !src;
+    clear.hidden = !selected;
+    button.disabled = !!selected;
+    button.dataset.asset = asset?.id ?? '';
+    image.alt = selected?.name ?? asset?.name ?? '';
+    if (src) image.src = src;
+    else image.removeAttribute('src');
+  };
+  file.addEventListener('change', show);
+  assets.addEventListener('change', () => {
+    file.value = '';
+    show();
   });
-}
-
-export function readCustomTrack(form: HTMLFormElement): CustomTrack | undefined {
-  const field = form.querySelector<HTMLInputElement>('[name=title]')!;
-  const title = field.value.trim();
-  if (!title) {
-    const error = form.querySelector<HTMLElement>('[data-custom-track-error]')!;
-    error.textContent = '请输入轨道名称。';
-    error.hidden = false;
-    field.focus();
-    return;
-  }
-  const entries = Array.from(form.querySelectorAll<HTMLElement>('.custom-track-entry'), (row) => ({
-    shot_id: row.dataset.shotId!, label: row.querySelector<HTMLInputElement>('[name=label]')!.value.trim(),
-  }));
-  return { id: form.dataset.trackId || crypto.randomUUID(), title, entries };
+  clear.addEventListener('click', () => {
+    file.value = '';
+    show();
+  });
+  return release;
 }

@@ -149,6 +149,7 @@ async fn main() -> anyhow::Result<()> {
                 kind: kind.into(),
                 shot_id: shot,
                 offset_frames,
+                custom_track_entry: None,
             };
             print_json(&intake.commit(&store, &id, name, options)?)
         }

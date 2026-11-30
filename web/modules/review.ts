@@ -2,8 +2,8 @@ import { assetById, mediaUrl, referenceImage } from './project.js';
 import type { Asset, Change, Project, Shot, Take } from './project.js';
 import { escapeHtml, noShots, stagePlaceholder, statusClass, statuses, takeCode, timecode } from './view.js';
 
-export function videoPlayer(item: Project, shot: Shot, take: Take, asset: Asset, art?: Asset): string {
-  return `<video id="review-video" controls preload="metadata" playsinline data-asset="${escapeHtml(asset.id)}" src="${escapeHtml(mediaUrl(item, asset.id))}" ${art ? `poster="${escapeHtml(mediaUrl(item, art.id))}"` : ''} aria-label="${escapeHtml(shot.title)} ${takeCode(take)}"></video>`;
+export function videoPlayer(item: Project, shot: Shot, take: Take, asset: Asset, art?: Asset, id = 'review-video'): string {
+  return `<video id="${escapeHtml(id)}" controls preload="metadata" playsinline data-asset="${escapeHtml(asset.id)}" src="${escapeHtml(mediaUrl(item, asset.id))}" ${art ? `poster="${escapeHtml(mediaUrl(item, art.id))}"` : ''} aria-label="${escapeHtml(shot.title)} ${takeCode(take)}"></video>`;
 }
 
 export function reviewView(item: Project, shot: Shot | undefined, take: Take | undefined): string {
@@ -37,7 +37,9 @@ export function reviewPanel(item: Project, shot: Shot, take: Take | undefined): 
     </div></section>`;
 }
 
-export function currentVideo(): HTMLVideoElement | null { return document.querySelector('#review-video'); }
+export function currentVideo(): HTMLVideoElement | null {
+  return document.querySelector('video#timeline-review-video') ?? document.querySelector('#review-video');
+}
 
 export function videoPosition(): { asset: string | undefined; time: number } {
   const video = currentVideo();
