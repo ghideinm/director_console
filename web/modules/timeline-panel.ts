@@ -1,10 +1,10 @@
 import { customTrackEditor } from './custom-tracks.js';
 import { generationForm } from './generation.js';
 import { audioPanel } from './preview.js';
-import { assetById, mediaUrl, referenceImage, referenceImages } from './project.js';
+import { assetById, mediaUrl, referenceImage, referenceImages, reviewedTake } from './project.js';
 import type { Project, Scene, Shot, Entity } from './project.js';
 import { referencesPanel } from './references.js';
-import { reviewPanel, videoPlayer } from './review.js';
+import { reviewPanel, reviewVersionInfo, videoPlayer } from './review.js';
 import { escapeHtml, takeCode } from './view.js';
 
 export type TimelineKind = 'add' | 'locations' | 'scenes' | 'characters' | 'shots' | 'references' | 'reviews' | 'sounds'
@@ -80,7 +80,7 @@ function imagePreview(project: Project, shot: Shot, entryId?: string): string {
   const images = referenceImages(project, shot);
   const active = images.find((image) => image.id === entryId) ?? images[0];
   const options = project.assets.filter((asset) => asset.kind === 'image' && !shot.reference_asset_ids.includes(asset.id));
-  return `${active ? `<button class="timeline-image-preview reference-thumb" type="button" data-action="preview-reference"
+  return `${active ? `<button class="timeline-image-preview" type="button" data-action="preview-reference"
     data-id="${escapeHtml(shot.id)}" data-asset="${escapeHtml(active.id)}" aria-label="预览 ${escapeHtml(active.name)}">
     <img src="${escapeHtml(mediaUrl(project, active.id))}" alt="${escapeHtml(active.name)}"></button>` : ''}
     ${referencesPanel(project, shot)}
@@ -154,9 +154,9 @@ function content(project: Project, target: TimelineTarget, active: Shot | undefi
     case 'reference': return shot ? imagePreview(project, shot, entryId) : '<p class="empty-text">先添加分镜。</p>';
     case 'review': {
       if (!shot) return '<p class="empty-text">先添加分镜。</p>';
-      const take = shot.takes.find((item) => item.id === entryId) ?? shot.takes.at(-1);
+      const take = reviewedTake(shot, entryId);
       const asset = take && assetById(project, take.asset_id);
-      return `${take && asset ? `<div class="stage timeline-media">${videoPlayer(project, shot, take, asset, referenceImage(project, shot), 'timeline-review-video')}</div>` : ''}
+      return `${reviewVersionInfo(shot, take)}${take && asset ? `<div class="stage timeline-media">${videoPlayer(project, shot, take, asset, referenceImage(project, shot), 'timeline-review-video')}</div>` : ''}
         <div class="actions"><button type="button" class="button" data-action="upload" data-kind="video">导入视频版本</button>
         <button type="button" class="button" data-action="timeline-full-review">打开完整审查${take ? ` · ${takeCode(take)}` : ''}</button></div>${reviewPanel(project, shot, take)}`;
     }

@@ -318,6 +318,10 @@ pub enum Change {
         shot_id: String,
         asset_id: String,
     },
+    SetPrimaryReference {
+        shot_id: String,
+        asset_id: String,
+    },
     RemoveReference {
         shot_id: String,
         asset_id: String,
@@ -583,13 +587,15 @@ impl Project {
             Change::AddReference { shot_id, asset_id } => {
                 self.add_reference(&shot_id, asset_id)?;
             }
+            Change::SetPrimaryReference { shot_id, asset_id } => {
+                self.asset(&asset_id, AssetKind::Image)?;
+                let shot = self.shot_mut(&shot_id)?;
+                let index = shot.reference_index(&asset_id)?;
+                shot.reference_asset_ids[..=index].rotate_right(1);
+            }
             Change::RemoveReference { shot_id, asset_id } => {
                 let shot = self.shot_mut(&shot_id)?;
-                let index = shot
-                    .reference_asset_ids
-                    .iter()
-                    .position(|id| *id == asset_id)
-                    .ok_or_else(|| invalid(format!("镜头 {shot_id} 未关联这张参考图")))?;
+                let index = shot.reference_index(&asset_id)?;
                 shot.reference_asset_ids.remove(index);
             }
             Change::AddAudio {
@@ -998,6 +1004,13 @@ impl GenerationBatch {
 }
 
 impl Shot {
+    fn reference_index(&self, asset_id: &str) -> Result<usize> {
+        self.reference_asset_ids
+            .iter()
+            .position(|id| id == asset_id)
+            .ok_or_else(|| invalid(format!("镜头 {} 未关联这张参考图", self.id)))
+    }
+
     fn take_mut(&mut self, id: &str) -> Result<&mut Take> {
         self.takes
             .iter_mut()

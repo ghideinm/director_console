@@ -221,6 +221,7 @@ small { font-size: 12px; }
 .overview-reference img { width: 100%; height: 100%; display: block; object-fit: cover; }
 .overview-reference span { font-size: 11px; }
 .overview-review-button { background: #242931; }
+.overview-review-alternate { color: var(--secondary); }
 .overview-review-button.status-pending { background: #382f23; }
 .overview-review-button.status-approved { background: #24362f; }
 .overview-review-button.status-revise { background: #392a2b; }
@@ -418,7 +419,8 @@ small { font-size: 12px; }
 .reference-thumb:hover { border-color: var(--accent); }
 .reference-thumb img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .reference-card figcaption { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding-top: 4px; color: var(--secondary); font-size: 12px; }
-.reference-card figcaption span { flex: 1 1 55px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.reference-card .reference-name { flex: 1 1 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.reference-primary { padding: 3px 7px; border: 1px solid #8f7044; border-radius: 4px; color: var(--accent); }
 .asset-list:not(:first-child), .audio-upload { margin-top: 9px; }
 .audio-upload { align-items: end; }
 .audio-upload input { max-width: 100px; }
@@ -508,8 +510,10 @@ dialog::backdrop { background: #090b11d4; }
 .timeline-panel-list .button { width: 100%; justify-content: flex-start; text-align: left; overflow-wrap: anywhere; }
 .timeline-panel audio { width: 100%; }
 .timeline-panel .timeline-media { min-height: 0; }
-.timeline-image-preview { display: grid; width: 100%; max-height: 240px; padding: 0; place-items: center; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--inset); }
-.timeline-image-preview img { display: block; max-width: 100%; max-height: 238px; width: auto; height: auto; object-fit: contain; }
+.timeline-image-preview { display: block; width: 100%; height: min(240px, 55vw); padding: 0; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--inset); }
+.timeline-image-preview img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.timeline-image-preview:not(:disabled) { cursor: zoom-in; }
+.timeline-image-preview:hover:not(:disabled) { border-color: var(--accent); }
 .timeline-image-preview:disabled { opacity: 1; }
 @media (max-width: 720px) {
   .timeline-panel { inset: auto 8px 8px; width: auto; max-height: min(72dvh, calc(100dvh - 64px)); }

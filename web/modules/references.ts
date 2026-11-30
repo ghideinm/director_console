@@ -7,14 +7,18 @@ export function referencesPanel(item: Project, shot: Shot, editable = true): str
   const add = editable ? '<button type="button" class="button button-small" data-action="upload" data-kind="image">添加图片</button>' : '';
   const requirements = editable && shot.reference_requirements.length
     ? `<div class="info-block"><div class="info-label">所需画面</div><p class="description">${escapeHtml(shot.reference_requirements.join('\n'))}</p></div>` : '';
-  const thumbnails = resources.map((asset) => {
+  const thumbnails = resources.map((asset, index) => {
     const name = escapeHtml(asset.name);
     const id = escapeHtml(asset.id);
+    const primary = index === 0
+      ? `<span class="reference-primary" data-reference-primary="${id}">主图</span>`
+      : editable ? `<button type="button" class="button button-small" data-action="set-primary-reference" data-id="${id}"
+        data-shot-id="${escapeHtml(shot.id)}" aria-label="将 ${name} 设为主图">设为主图</button>` : '';
     const remove = editable
       ? `<button type="button" class="button button-small" data-action="remove-reference" data-id="${id}" aria-label="移除 ${name}">移除</button>` : '';
     return `<figure class="reference-card"><button type="button" class="reference-thumb" data-action="preview-reference" data-id="${escapeHtml(shot.id)}" data-asset="${id}" aria-label="预览 ${name}">
       <img src="${escapeHtml(mediaUrl(item, asset.id))}" alt="" loading="lazy" decoding="async"></button>
-      <figcaption><span title="${name}">${name}</span>${remove}</figcaption></figure>`;
+      <figcaption><span class="reference-name" title="${name}">${name}</span>${primary}${remove}</figcaption></figure>`;
   }).join('');
   return `<section class="inspector-section references-panel"><div class="panel-heading"><h3>参考图</h3>${add}</div>
     ${resources.length ? `<div class="reference-gallery">${thumbnails}</div>` : '<p class="empty-text">待补参考图</p>'}${requirements}</section>`;

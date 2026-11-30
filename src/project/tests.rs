@@ -149,6 +149,88 @@ fn invalid_attachment_does_not_register_uploaded_asset() {
 }
 
 #[test]
+fn primary_reference_preserves_other_order_and_survives_reopen() {
+    let directory = TestDirectory::default();
+    let store = directory.store();
+    let mut current = project(&store);
+    for id in ["a", "b", "c", "unattached"] {
+        current = apply(
+            &store,
+            &current,
+            Change::AddAsset {
+                asset: Asset {
+                    id: id.into(),
+                    kind: AssetKind::Image,
+                    name: format!("{id}.png"),
+                    filename: format!("{id}.png"),
+                    content_type: "image/png".into(),
+                    duration_ms: None,
+                },
+                attach: (id != "unattached").then(|| Attach::Reference {
+                    shot_id: "S01".into(),
+                }),
+            },
+        );
+    }
+    current = apply(
+        &store,
+        &current,
+        Change::AddAsset {
+            asset: Asset {
+                id: "sound".into(),
+                kind: AssetKind::Audio,
+                name: "sound.wav".into(),
+                filename: "sound.wav".into(),
+                content_type: "audio/wav".into(),
+                duration_ms: Some(1000),
+            },
+            attach: None,
+        },
+    );
+    let choose = |asset| {
+        serde_json::from_value(serde_json::json!({
+            "type": "set_primary_reference",
+            "shot_id": "S01",
+            "asset_id": asset
+        }))
+        .unwrap()
+    };
+    for (asset, reason) in [("unattached", "未关联"), ("sound", "类型与用途不匹配")] {
+        assert!(matches!(
+            store.apply(&current.id, current.revision, choose(asset)),
+            Err(StoreError::Invalid(message)) if message.contains(reason)
+        ));
+    }
+    let unchanged = store.load(&current.id).unwrap();
+    assert_eq!(unchanged.revision, current.revision);
+    assert_eq!(
+        unchanged.draft.shots[0].reference_asset_ids,
+        ["a", "b", "c"]
+    );
+
+    current = apply(&store, &current, choose("c"));
+    current = apply(&store, &current, choose("c"));
+    assert_eq!(current.draft.shots[0].reference_asset_ids, ["c", "a", "b"]);
+    let mut draft = current.draft.clone();
+    draft.shots.swap(0, 1);
+    draft.shots[1].reference_asset_ids.reverse();
+    apply(&store, &current, Change::EditDraft { draft });
+    let reopened = directory.store().load(&current.id).unwrap();
+    assert_eq!(reopened.draft.shots[1].id, "S01");
+    assert_eq!(reopened.draft.shots[1].reference_asset_ids, ["c", "a", "b"]);
+
+    let fallback = apply(
+        &store,
+        &reopened,
+        Change::RemoveReference {
+            shot_id: "S01".into(),
+            asset_id: "c".into(),
+        },
+    );
+    assert_eq!(fallback.draft.shots[1].reference_asset_ids, ["a", "b"]);
+}
+
+#[test]
 fn cue_keeps_shot_anchor_when_draft_is_reordered_and_retimed() {
     let directory = TestDirectory::default();
     let store = directory.store();

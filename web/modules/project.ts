@@ -70,6 +70,7 @@ export type Change =
   | { type: 'update_project'; title: string; premise: string }
   | { type: 'add_reference'; shot_id: string; asset_id: string }
   | { type: 'remove_reference'; shot_id: string; asset_id: string }
+  | { type: 'set_primary_reference'; shot_id: string; asset_id: string }
   | { type: 'move_audio'; cue_id: string; offset_frames: number }
   | { type: 'remove_audio'; cue_id: string }
   | { type: 'set_take_status'; shot_id: string; take_id: string; status: TakeStatus }
@@ -94,6 +95,22 @@ export function referenceImages(item: Project, shot: Shot): Asset[] {
 
 export function referenceImage(item: Project, shot: Shot): Asset | undefined {
   return referenceImages(item, shot)[0];
+}
+
+export function selectedTake(shot: Shot): Take | undefined {
+  return shot.takes.find((item) => item.id === shot.selected_take_id);
+}
+
+export function latestTake(shot: Shot): Take | undefined {
+  let latest: Take | undefined;
+  for (const take of shot.takes) {
+    if (!latest || take.version > latest.version) latest = take;
+  }
+  return latest;
+}
+
+export function reviewedTake(shot: Shot, preferred?: string | null): Take | undefined {
+  return shot.takes.find((item) => item.id === preferred) ?? selectedTake(shot) ?? latestTake(shot);
 }
 
 export function timedShots(item: Project): TimedShot[] {

@@ -295,7 +295,118 @@ async function verifyPreview(page, media) {
   return alternateReference;
 }
 
-async function verifyReview(page, media, alternateReference) {
+async function verifyPrimaryReference(page, project, alternateReference) {
+  const before = await json(project);
+  const shot = before.draft.shots.find((item) => item.id === 'S01');
+  const [firstId, alternateId] = shot.reference_asset_ids;
+  const firstReference = `${project}/media/${firstId}`;
+  assert.equal(alternateReference, `${project}/media/${alternateId}`);
+  const tab = (name) => `[data-action="tab"][data-tab="${name}"]`;
+  const choosePrimary = (scope, id) => page.click(`${scope} [data-action="set-primary-reference"][data-id="${id}"]`);
+  const card = (scope) => `${scope} .reference-gallery .reference-card`;
+  const checkGallery = async (scope, orderedIds) => {
+    const cards = await page.evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(card(scope))}), (card) => {
+      const badge = card.querySelector('[data-reference-primary]');
+      return { id: card.querySelector('.reference-thumb').dataset.asset,
+        primary: badge ? { id: badge.dataset.referencePrimary, text: badge.textContent.trim() } : null };
+    })`);
+    assert.deepEqual(cards, orderedIds.map((id, index) => ({ id, primary: index === 0 ? { id, text: '主图' } : null })));
+  };
+  const overviewImage = '.overview-references .overview-reference[data-id="S01"] img';
+  const waitImage = (selector, url, description) => page.until(`(() => {
+    const image = document.querySelector(${JSON.stringify(selector)});
+    return image?.src === ${JSON.stringify(url)} && image.naturalWidth === 160;
+  })()`, description);
+  const waitPoster = (selector, url, description) => page.until(`document.querySelector(${JSON.stringify(selector)})?.poster === ${JSON.stringify(url)}`, description);
+
+  await page.click(tab('overview'));
+  await page.click('.overview-references .overview-reference[data-id="S01"]');
+  assert(await page.evaluate(`(() => {
+    const panel = document.querySelector('.timeline-panel');
+    return panel.querySelector('.timeline-image-preview').getBoundingClientRect().bottom
+      <= panel.querySelector('.references-panel').getBoundingClientRect().top;
+  })()`), '大图预览与下方图库各有独立布局空间');
+  await checkGallery('.timeline-panel', [firstId, alternateId]);
+  await choosePrimary('.timeline-panel', alternateId);
+  await waitImage(overviewImage, alternateReference, '总览缩略图跟随新主图');
+  await waitImage('.timeline-panel .timeline-image-preview img', alternateReference, '参考图详情定位到新主图');
+  await checkGallery('.timeline-panel', [alternateId, firstId]);
+  await checkGallery('.overview-detail', [alternateId, firstId]);
+  await openGalleryReference(page, '.timeline-panel', 0);
+  assert.equal(await dialogReference(page, '1 / 2'), alternateReference);
+  await closeReference(page);
+  const updated = await json(project);
+  assert.deepEqual(updated.draft.shots, before.draft.shots.map((item) => item.id === shot.id
+    ? { ...item, reference_asset_ids: [alternateId, firstId] } : item));
+  assert.deepEqual(updated.assets, before.assets);
+  await waitPoster('.overview-detail #review-video', alternateReference, '总览播放器封面跟随新主图');
+  await closeTimeline(page);
+
+  await page.click(tab('preview'));
+  await waitImage('#preview-image', alternateReference, '有声预演显示新主图');
+  await page.send('Page.reload');
+  await waitImage(overviewImage, alternateReference, '重开后仍显示新主图');
+  await checkGallery('.overview-detail', [alternateId, firstId]);
+  await page.click('.overview-review-button[data-id="S01"]');
+  await waitPoster('#timeline-review-video', alternateReference, '时间轴审查播放器封面跟随新主图');
+  await page.click('.timeline-panel [data-action="timeline-full-review"]');
+  await waitPoster('#review-video', alternateReference, '完整审查播放器封面跟随新主图');
+  await choosePrimary('#inspector', firstId);
+  await waitPoster('#review-video', firstReference, '从审查页恢复原主图');
+  await checkGallery('#inspector', [firstId, alternateId]);
+  assert.deepEqual((await json(project)).draft.shots, before.draft.shots);
+}
+
+async function verifyPreferredTake(page, project) {
+  const before = await json(project);
+  const shot = before.draft.shots.find((item) => item.id === 'S01');
+  const [selected, latest] = shot.takes;
+  assert.equal(shot.selected_take_id, selected.id);
+  assert.equal(latest.status, 'pending');
+  const checkVideo = (selector, take) => page.until(`(() => {
+    const video = document.querySelector(${JSON.stringify(selector)});
+    return video?.dataset.asset === ${JSON.stringify(take.asset_id)} && video.readyState >= 2;
+  })()`, `播放器加载 v0${take.version}`);
+  const play = async (selector) => {
+    const video = `document.querySelector(${JSON.stringify(selector)})`;
+    await page.evaluate(`${video}.play()`);
+    await page.until(`${video}.currentTime > 0.1`, '播放器时间前进');
+    await page.evaluate(`${video}.pause()`);
+  };
+  const track = '.overview-review-button[data-id="S01"]';
+  const quick = '.overview-detail #review-video';
+  const panelVideo = '#timeline-review-video';
+
+  await page.click('[data-action="tab"][data-tab="overview"]');
+  await closeTimeline(page);
+  for (const selector of [track, '.overview-detail-heading']) {
+    const text = await page.evaluate(`document.querySelector(${JSON.stringify(selector)}).textContent`);
+    assert.match(text, /v01/);
+    assert.match(text, /选用/);
+    assert.match(text, /最新\s*v02/);
+  }
+  await checkVideo(quick, selected);
+  await play(quick);
+  await page.click(track);
+  await checkVideo(panelVideo, selected);
+  await closeTimeline(page);
+  await page.click('.overview-detail [data-action="overview-review"]');
+  await checkVideo(panelVideo, selected);
+  await page.click('.timeline-panel [data-action="timeline-full-review"]');
+  await checkVideo('#review-video', selected);
+
+  const row = (take) => `.take-button[data-id="${take.id}"]`;
+  assert.match(await page.evaluate(`document.querySelector(${JSON.stringify(row(selected))}).textContent`), /选用/);
+  const latestText = await page.evaluate(`document.querySelector(${JSON.stringify(row(latest))}).textContent`);
+  assert.match(latestText, /待审\s*·\s*最新/);
+  assert.doesNotMatch(latestText, /选用/);
+  await page.click(row(latest));
+  await checkVideo('#review-video', latest);
+  await play('#review-video');
+  assert.deepEqual(await json(project), before, '显式查看最新版保留原来的交剪选用');
+}
+
+async function verifyReview(page, project, media, alternateReference) {
   await openGalleryReference(page, '#inspector', 1);
   assert.equal(await dialogReference(page, '2 / 2'), alternateReference);
   await closeReference(page);
@@ -315,14 +426,20 @@ async function verifyReview(page, media, alternateReference) {
     form.requestSubmit();
   })()`);
   await page.until(`document.querySelector('.note p')?.textContent === ${JSON.stringify(note)}`, '保存批注');
-  await page.click('[data-action="take-status"][data-status="changes_requested"]');
-  await page.until(`document.querySelector('[data-status="changes_requested"][aria-pressed="true"]')`, 'v01 标记返工');
+  await page.click('[data-action="take-status"][data-status="approved"]');
+  await page.click('[data-action="select-take"]');
+  await page.until(`document.querySelector('[data-action="select-take"]:disabled')?.textContent === '已选用'`, '选用通过的 v01');
   await page.upload('video', media.secondVideo);
   await page.until(`document.querySelector('.take-button[aria-current="true"] .take-id')?.textContent === 'v02'`, 'v02 独立版本');
   assert.equal(await page.evaluate(`document.querySelectorAll('.note').length`), 0);
+  await verifyPrimaryReference(page, project, alternateReference);
+  await verifyPreferredTake(page, project);
   await page.click('[data-action="take-status"][data-status="approved"]');
   await page.click('[data-action="select-take"]');
   await page.until(`document.querySelector('[data-action="select-take"]:disabled')?.textContent === '已选用'`, '选用通过的 v02');
+  await page.click('.take-list li:nth-child(1) .take-button');
+  await page.click('[data-action="take-status"][data-status="changes_requested"]');
+  await page.until(`document.querySelector('[data-status="changes_requested"][aria-pressed="true"]')`, 'v01 标记返工');
 
   await page.send('Page.reload');
   await page.until(`document.querySelector('.overview-review-button[data-id="S01"]')?.textContent.includes('v02 · 通过')`, '重开后总览保留通过状态');
@@ -1254,7 +1371,7 @@ async function run() {
     const project = await prepareProject(page, base);
     await verifyOverviewZoom(page);
     const alternateReference = await verifyPreview(page, media);
-    await verifyReview(page, media, alternateReference);
+    await verifyReview(page, project, media, alternateReference);
     await verifyExport(page, project, directory, media, env);
     await verifyGenerationBatch(page, project);
     await verifyTimelineCrossEdit(page, project);
@@ -1291,7 +1408,7 @@ for (const [name, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
 try {
   await run();
   signal.throwIfAborted();
-  console.log('项目创建、空总览规划、时间轴定位及自定义轨、并发保存、离开编辑保护、生成批次与接力、有声预演、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
+  console.log('项目创建、空总览规划、时间轴及自定义轨、主参考图、并发保存、离开编辑保护、生成批次与接力、有声预演、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
 } catch (error) {
   console.error(signal.aborted ? signal.reason.message : error);
   process.exitCode ||= 1;

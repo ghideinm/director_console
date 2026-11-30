@@ -145,11 +145,19 @@ export function rebaseChange(base: Project, change: Change, latest: Project): Ch
       return tracks && { ...change, tracks };
     }
     case 'add_reference':
-    case 'remove_reference': {
+    case 'remove_reference':
+    case 'set_primary_reference': {
       if (!unchangedShot(base, latest, change.shot_id) || !unchangedAsset(base, latest, change.asset_id)) return null;
-      const before = findShot(base, change.shot_id)!.reference_asset_ids.includes(change.asset_id);
-      const current = findShot(latest, change.shot_id)!.reference_asset_ids.includes(change.asset_id);
-      return before === current && current === (change.type === 'remove_reference') ? change : null;
+      const previous = findShot(base, change.shot_id)!.reference_asset_ids;
+      const updated = findShot(latest, change.shot_id)!.reference_asset_ids;
+      const wasAttached = previous.includes(change.asset_id);
+      const isAttached = updated.includes(change.asset_id);
+      if (wasAttached !== isAttached || isAttached === (change.type === 'add_reference')) return null;
+      const samePrimary = previous[0] === updated[0];
+      if (change.type === 'set_primary_reference' && !samePrimary) return null;
+      if (change.type === 'remove_reference' && !samePrimary
+        && (previous[0] === change.asset_id || updated[0] === change.asset_id)) return null;
+      return change;
     }
     case 'move_audio':
     case 'remove_audio': {

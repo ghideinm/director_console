@@ -1,4 +1,4 @@
-import { assetById, mediaUrl, referenceImage } from './project.js';
+import { assetById, latestTake, mediaUrl, referenceImage, selectedTake } from './project.js';
 import type { Asset, Change, Project, Shot, Take } from './project.js';
 import { escapeHtml, noShots, stagePlaceholder, statusClass, statuses, takeCode, timecode } from './view.js';
 
@@ -6,11 +6,25 @@ export function videoPlayer(item: Project, shot: Shot, take: Take, asset: Asset,
   return `<video id="${escapeHtml(id)}" controls preload="metadata" playsinline data-asset="${escapeHtml(asset.id)}" src="${escapeHtml(mediaUrl(item, asset.id))}" ${art ? `poster="${escapeHtml(mediaUrl(item, art.id))}"` : ''} aria-label="${escapeHtml(shot.title)} ${takeCode(take)}"></video>`;
 }
 
+export function reviewVersionInfo(shot: Shot, take?: Take): string {
+  if (!take) return '';
+  const selected = selectedTake(shot);
+  const latest = latestTake(shot);
+  const roles = [selected?.id === take.id ? '选用' : '', latest?.id === take.id ? '最新' : ''].filter(Boolean);
+  const selectedElsewhere = selected && selected.id !== take.id;
+  const latestElsewhere = latest && latest.id !== take.id;
+  return `<div class="heading-detail review-version-info">
+    <span class="pill status-${statusClass(take.status)}">正在看 ${takeCode(take)} · ${statuses[take.status]}${roles.length ? ` · ${roles.join(' · ')}` : ''}</span>
+    ${selectedElsewhere ? `<span class="meta">选用 ${takeCode(selected)}${latest?.id === selected.id ? ' · 最新' : ''}</span>` : ''}
+    ${latestElsewhere && latest.id !== selected?.id ? `<span class="meta">最新 ${takeCode(latest)} · ${statuses[latest.status]}</span>` : ''}
+  </div>`;
+}
+
 export function reviewView(item: Project, shot: Shot | undefined, take: Take | undefined): string {
   if (!shot) return noShots('先创建分镜，再把视频导入对应镜头。');
   const asset = take ? assetById(item, take.asset_id) : undefined;
   const art = referenceImage(item, shot);
-  return `<div class="panel-heading editor-bar"><div class="heading-detail"><span class="shot-code">${escapeHtml(shot.id)}</span><h1>${escapeHtml(shot.title)}</h1>${take ? `<span class="pill status-${statusClass(take.status)}">${takeCode(take)} · ${statuses[take.status]}</span>` : ''}</div>
+  return `<div class="panel-heading editor-bar"><div class="heading-detail"><span class="shot-code">${escapeHtml(shot.id)}</span><h1>${escapeHtml(shot.title)}</h1>${reviewVersionInfo(shot, take)}</div>
     <button type="button" class="button ${asset ? '' : 'button-primary'}" data-action="upload" data-kind="video">导入视频版本</button></div>
     <div class="stage">${take && asset
       ? videoPlayer(item, shot, take, asset, art)
@@ -20,9 +34,10 @@ export function reviewView(item: Project, shot: Shot | undefined, take: Take | u
 
 export function reviewPanel(item: Project, shot: Shot, take: Take | undefined): string {
   if (!take) return '<section class="inspector-section"><h3>视频版本</h3><p class="empty-text">导入后可切换版本并添加时间点意见。</p></section>';
+  const latest = latestTake(shot);
   const choices = shot.takes.map((entry) => {
     const name = assetById(item, entry.asset_id)?.name ?? '素材缺失';
-    return `<li><button class="take-button" type="button" data-action="take" data-id="${escapeHtml(entry.id)}" aria-current="${entry.id === take.id}" title="${escapeHtml(name)}"><span class="take-id">${takeCode(entry)}</span><span class="take-name">${escapeHtml(name)}</span><span class="status-${statusClass(entry.status)}">${statuses[entry.status]}${shot.selected_take_id === entry.id ? ' · 选用' : ''}</span></button></li>`;
+    return `<li><button class="take-button" type="button" data-action="take" data-id="${escapeHtml(entry.id)}" aria-current="${entry.id === take.id}" title="${escapeHtml(name)}"><span class="take-id">${takeCode(entry)}</span><span class="take-name">${escapeHtml(name)}</span><span class="status-${statusClass(entry.status)}">${statuses[entry.status]}${shot.selected_take_id === entry.id ? ' · 选用' : ''}${latest?.id === entry.id ? ' · 最新' : ''}</span></button></li>`;
   }).join('');
   const notes = take.comments.map((comment) => `<li class="note"><button type="button" class="note-time meta" data-action="seek-video" data-ms="${comment.at_ms}">${timecode(comment.at_ms, true)}</button><p>${escapeHtml(comment.text)}</p></li>`).join('');
   return `<section class="inspector-section"><h3>视频版本</h3><ul class="take-list">${choices}</ul></section>

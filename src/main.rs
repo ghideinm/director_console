@@ -202,6 +202,7 @@ struct ShotPacket<'a> {
     location: &'a Subject,
     characters: Vec<&'a Subject>,
     audio: Vec<&'a AudioCue>,
+    primary_reference_asset_id: Option<&'a str>,
     media: Vec<ShotAsset<'a>>,
     generation_batches: Vec<&'a GenerationBatch>,
 }
@@ -257,6 +258,16 @@ fn shot_packet<'a>(
         .flat_map(|batch| &batch.handoffs)
         .flat_map(FrameHandoff::anchor_ids)
         .collect();
+    let primary_reference_asset_id = shot
+        .reference_asset_ids
+        .iter()
+        .find(|id| {
+            project
+                .assets
+                .iter()
+                .any(|asset| &asset.id == *id && asset.kind == AssetKind::Image)
+        })
+        .map(String::as_str);
     let media = project
         .assets
         .iter()
@@ -282,6 +293,7 @@ fn shot_packet<'a>(
         location,
         characters,
         audio,
+        primary_reference_asset_id,
         media,
         generation_batches,
     })

@@ -1,8 +1,8 @@
-import { assetById, mediaUrl, referenceImage, sceneGroups, timedShots } from './project.js';
+import { assetById, latestTake, mediaUrl, referenceImage, reviewedTake, sceneGroups, timedShots } from './project.js';
 import type { Project, Shot, TimedShot } from './project.js';
 import { timelineAttributes } from './timeline-panel.js';
 import type { TimelineTarget } from './timeline-panel.js';
-import { videoPlayer } from './review.js';
+import { reviewVersionInfo, videoPlayer } from './review.js';
 import { referencesPanel } from './references.js';
 import { escapeHtml, frameSeconds, noShots, shotDetails, stagePlaceholder, statusClass, statuses, takeCode, timecode } from './view.js';
 
@@ -189,15 +189,14 @@ function overviewAudio(item: Project, timing: TimedShot[], total: number, select
 }
 
 function overviewDetail(item: Project, shot: Shot): string {
-  const take = shot.takes.at(-1);
+  const take = reviewedTake(shot);
   const asset = take && assetById(item, take.asset_id);
   const art = referenceImage(item, shot);
-  const selected = shot.takes.find((entry) => entry.id === shot.selected_take_id);
   const buttons = `<button type="button" class="button" data-action="overview-edit" data-id="${escapeHtml(shot.id)}">编辑分镜</button>
     <button type="button" class="button button-primary" data-action="overview-review" data-id="${escapeHtml(shot.id)}" ${take ? `data-take="${escapeHtml(take.id)}"` : ''}>打开审查</button>`;
   return `<section class="overview-detail" aria-labelledby="overview-shot-title">
     <div class="panel-heading overview-detail-heading"><div class="heading-detail"><span class="shot-code">${escapeHtml(shot.id)}</span><h2 id="overview-shot-title">${escapeHtml(shot.title)}</h2>
-    ${take ? `<span class="pill status-${statusClass(take.status)}">${takeCode(take)} · ${statuses[take.status]}</span>` : ''}${selected ? `<span class="meta">已选 ${takeCode(selected)}</span>` : ''}</div><div class="actions">${buttons}</div></div>
+    ${reviewVersionInfo(shot, take)}</div><div class="actions">${buttons}</div></div>
     <div class="overview-detail-body"><div class="stage">${take && asset ? videoPlayer(item, shot, take, asset, art)
       : art ? `<img src="${escapeHtml(mediaUrl(item, art.id))}" alt="${escapeHtml(shot.title)}参考图">`
       : stagePlaceholder('暂无参考图和视频', '打开镜头可添加素材')}</div>
@@ -246,10 +245,16 @@ export function overviewView(item: Project, shot: Shot | undefined, zoom: number
   }).join('');
   const review = timing.map((part) => {
     const { shot } = part;
-    const take = shot.takes.at(-1);
-    const label = take ? `${takeCode(take)} · ${statuses[take.status]}` : '无视频';
+    const take = reviewedTake(shot);
+    const latest = latestTake(shot);
+    const roles = take && [take.id === shot.selected_take_id ? '选用' : '', take.id === latest?.id ? '最新' : ''].filter(Boolean);
+    const label = take ? `${takeCode(take)} · ${statuses[take.status]} · ${roles?.join(' · ')}` : '无视频';
+    const alternate = latest && latest.id !== take?.id ? `最新 ${takeCode(latest)} · ${statuses[latest.status]}` : '';
+    const pending = shot.takes.filter((candidate) => candidate.id !== take?.id && candidate.id !== latest?.id && candidate.status === 'pending').length;
+    const description = [shot.id, label, alternate, pending ? `另有 ${pending} 版待审` : ''].filter(Boolean).join(' · ');
+    const content = escapeHtml(label) + (alternate ? `<span class="overview-review-alternate"> · ${escapeHtml(alternate)}</span>` : '');
     return overviewItem(part.start, part.end, total, { kind: 'review', id: shot.id, entryId: take?.id },
-      `${shot.id} · ${label}`, label, `overview-review-button ${take ? `status-${statusClass(take.status)}` : ''}`, shot.id === selectedShotId);
+      description, content, `overview-review-button ${take ? `status-${statusClass(take.status)}` : ''}`, shot.id === selectedShotId);
   }).join('');
   const cast = item.draft.characters.map((character) => {
     const appearances = timing.filter(({ shot }) => shot.character_ids.includes(character.id));

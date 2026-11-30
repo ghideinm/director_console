@@ -6,7 +6,7 @@ import { bindGenerationEditor, generationView, readGenerationBatch } from './mod
 import { bindOverviewMarkers, overviewView, zoomOverview } from './modules/overview.js';
 import { showOverviewPosition } from './modules/overview-position.js';
 import { audioPanel, Preview, previewView } from './modules/preview.js';
-import { assetById, projectUrl, sceneGroups, timedShots } from './modules/project.js';
+import { assetById, projectUrl, reviewedTake, sceneGroups, timedShots } from './modules/project.js';
 import type { Asset, AssetKind, Change, CustomTrackEntry, Draft, Entity, Project, ProjectSummary, Scene, Shot, Tab, Take, TakeStatus } from './modules/project.js';
 import { openImagePreview, openReferencePreview, referencesPanel } from './modules/references.js';
 import { currentVideo, restoreVideo, reviewComment, reviewPanel, reviewView, seekVideo, videoPosition } from './modules/review.js';
@@ -78,9 +78,7 @@ function hasDraft(): boolean {
 function activeShot(): Shot | undefined { return shots().find((shot) => shot.id === selectedShotId); }
 
 function activeTake(shot = activeShot()): Take | undefined {
-  return shot?.takes.find((take) => take.id === selectedTakeId)
-    ?? shot?.takes.find((take) => take.id === shot?.selected_take_id)
-    ?? shot?.takes.at(-1);
+  return shot ? reviewedTake(shot, selectedTakeId) : undefined;
 }
 
 class HttpError extends Error {
@@ -359,7 +357,7 @@ function shotList(): string {
   const groups = sceneGroups(project!, timedShots(project!)).map(({ scene, shots: sceneShots }) => {
     const index = draft.scenes.indexOf(scene);
     const buttons = sceneShots.map((shot) => {
-      const take = shot.takes.find((entry) => entry.id === shot.selected_take_id) ?? shot.takes.at(-1);
+      const take = reviewedTake(shot);
       const current = selectedShotId === shot.id;
       return `<button class="shot-item" type="button" data-action="shot" data-id="${escapeHtml(shot.id)}" aria-current="${current}">
         <span class="shot-code">${escapeHtml(shot.id)}</span><span class="shot-item-text"><strong>${escapeHtml(shot.title)}</strong><small class="meta">${frameSeconds(shot.duration_frames, project!.fps)} 秒</small></span>
@@ -666,7 +664,7 @@ function openTimeline(target: TimelineTarget, trigger?: HTMLButtonElement): bool
       overviewFrame = preview.frame + (audio?.offset_frames ?? mark?.offset_frames ?? 0);
     }
     selectedShotId = shot.id;
-    selectedTakeId = target.kind === 'review' ? target.entryId ?? shot.takes.at(-1)?.id ?? null : null;
+    selectedTakeId = target.kind === 'review' ? reviewedTake(shot, target.entryId)?.id ?? null : null;
   }
   render();
   const panel = app.querySelector<HTMLElement>('.timeline-panel')!;
@@ -1016,6 +1014,15 @@ document.addEventListener('click', (event) => {
     }
     case 'upload': chooseFile(button.dataset.kind as AssetKind); break;
     case 'remove-reference': if (id && shot) void saveChange({ type: 'remove_reference', shot_id: shot.id, asset_id: id }); break;
+    case 'set-primary-reference': {
+      const owner = button.dataset.shotId;
+      if (id && owner) {
+        const timeline = tab === 'overview' && timelineTarget?.kind === 'reference' && timelineTarget.id === owner
+          ? { ...timelineTarget, entryId: id } : undefined;
+        void saveChange({ type: 'set_primary_reference', shot_id: owner, asset_id: id }, '主参考图已更新', { timeline });
+      }
+      break;
+    }
     case 'remove-audio':
       if (id) void saveChange({ type: 'remove_audio', cue_id: id }, '音频已移除',
         { timeline: tab === 'overview' ? { kind: 'audio', shotId: shot?.id } : undefined });
