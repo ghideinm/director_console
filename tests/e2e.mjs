@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, readdir, rename, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { BrowserPage, chromeExecutable, launch, retry } from './browser.mjs';
@@ -27,6 +27,58 @@ const draft = {
   scenes: [{ id: 'A01', title: '核对资料', location_id: 'L01', description: '两次操作' }],
   shots: [shotFixture('S01', '查阅资料'), shotFixture('S02', '收起资料')],
 };
+
+async function runFakeCodex(directory) {
+  const assert = require('node:assert/strict');
+  const { appendFileSync, existsSync, readFileSync, writeFileSync } = require('node:fs');
+  const { dirname, join } = require('node:path');
+  const { setTimeout } = require('node:timers/promises');
+  const args = process.argv.slice(2);
+  const option = (name) => {
+    const index = args.indexOf(name);
+    assert(index >= 0 && args[index + 1], `缺少 Codex 参数 ${name}`);
+    return args[index + 1];
+  };
+  assert.equal(args[0], 'exec');
+  assert.equal(args.at(-1), '-');
+  const output = option('--output-last-message');
+  const schemaPath = option('--output-schema');
+  assert.equal(dirname(schemaPath), process.cwd());
+  assert.equal(dirname(output), process.cwd());
+  const schema = JSON.parse(readFileSync(schemaPath, 'utf8'));
+  const prompt = readFileSync(0, 'utf8');
+  const log = join(directory, 'calls.jsonl');
+  const first = readFileSync(log, 'utf8') === '';
+  appendFileSync(log, `${JSON.stringify({ prompt, required: schema.required })}\n`);
+  if (first) {
+    writeFileSync(output, '{"outline":');
+    return;
+  }
+  const parent = process.ppid;
+  const deadline = Date.now() + 8_000;
+  while (!existsSync(join(directory, 'release'))) {
+    if (process.ppid !== parent || !existsSync(directory) || Date.now() >= deadline) {
+      throw new Error('离线草稿测试未及时释放 Codex 替身');
+    }
+    await setTimeout(20);
+  }
+  writeFileSync(output, readFileSync(join(directory, 'draft.json')));
+}
+
+async function prepareFakeCodex(directory, env) {
+  const fixture = join(directory, 'codex-fixture');
+  await mkdir(fixture);
+  await writeFile(join(fixture, 'draft.json'), JSON.stringify(draft));
+  await writeFile(join(fixture, 'calls.jsonl'), '');
+  // The service launches this executable through the same CLI boundary used in production.
+  const program = `#!/usr/bin/env node\n(${runFakeCodex.toString()})(${JSON.stringify(fixture)}).catch((error) => {\n  console.error(error);\n  process.exitCode = 1;\n});\n`;
+  await writeFile(join(fixture, 'codex'), program, { mode: 0o700 });
+  return {
+    env: { ...env, PATH: [fixture, env.PATH].filter(Boolean).join(delimiter) },
+    calls: async () => (await readFile(join(fixture, 'calls.jsonl'), 'utf8')).split('\n').filter(Boolean).map((line) => JSON.parse(line)),
+    release: () => writeFile(join(fixture, 'release'), ''),
+  };
+}
 
 async function generateMedia(directory, env) {
   const paths = {
@@ -62,6 +114,14 @@ async function json(url, options = {}) {
   return response.json();
 }
 
+function requestDraft(project, revision) {
+  return fetch(`${project}/draft`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expected_revision: revision }),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(2_000)]),
+  });
+}
+
 async function verifyFileEntry(page) {
   await page.send('Page.navigate', { url: new URL('../web/index.html', import.meta.url).href });
   const entry = await page.until(`(() => {
@@ -89,7 +149,7 @@ async function createProject(page, base, selector, name) {
   return `${base}/api/projects/${id}`;
 }
 
-async function prepareProject(page, base) {
+async function prepareProject(page, base, dataDir, codex) {
   for (const path of ['/', '/modules/references.js']) {
     const response = await fetch(new URL(path, base), {
       method: 'HEAD', signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
@@ -106,17 +166,65 @@ async function prepareProject(page, base) {
   assert.equal(created.title, title);
   assert.deepEqual(created.draft.shots, []);
   assert.deepEqual(created.custom_tracks, []);
-  // Use the same API as the live UI to save a fixed draft without invoking Codex.
-  await json(`${url}/changes`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ expected_revision: created.revision, change: { type: 'set_draft', draft } }),
-  });
+  const generate = '[data-action="generate-draft"]';
+  const failure = '[data-draft-error]:not([hidden])';
+  const premise = '操作者打开工作台上两张封好的资料卡，核对后按原样收好。';
+  await page.evaluate(`(() => {
+    const input = document.querySelector('form[data-form="project"] [name="premise"]');
+    input.value = ${JSON.stringify(premise)};
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await page.click(generate);
+  const message = await page.until(`!document.querySelector('#work-status').textContent
+    && document.querySelector(${JSON.stringify(failure)})?.textContent.trim()`, '损坏草稿返回持续可见的错误');
+  assert.match(message, /草稿格式无效/);
+  const failed = await json(url);
+  assert.deepEqual(failed, { ...created, revision: created.revision + 1, premise });
+  assert.equal(await page.evaluate(`document.querySelector('form[data-form="project"] [name="premise"]').value`), premise);
+  const attempts = await codex.calls();
+  assert.equal(attempts.length, 1);
+  assert(attempts[0].prompt.trimEnd().endsWith(premise), 'Codex 从标准输入读取最新剧情');
+  assert.deepEqual(attempts[0].required, ['outline', 'characters', 'locations', 'scenes', 'shots']);
+
+  await page.click('main [data-action="tab"][data-tab="overview"]');
+  await page.until(`document.querySelector('.overview-planning')`, '生成失败后仍可进入总览手动搭建');
+  await page.click('[data-action="tab"][data-tab="draft"]');
+  assert.match(await page.evaluate(`document.querySelector(${JSON.stringify(failure)})?.textContent ?? ''`), /草稿格式无效/);
+
+  try {
+    await page.click(generate);
+    await retry(async () => (await codex.calls()).length >= 2, '离线 Codex 进入第二次生成', signal);
+    assert.match(await page.evaluate(`document.querySelector('#work-status').textContent`), /正在生成草稿/);
+    assert.equal(await page.evaluate(`Boolean(document.querySelector(${JSON.stringify(failure)}))`), false);
+    const pending = await requestDraft(url, failed.revision);
+    assert.equal(pending.status, 423);
+    assert.match((await pending.json()).error, /正在生成草稿/);
+    await assert.rejects(exec(binary, ['--data-dir', dataDir, 'draft', created.id, '--revision', String(failed.revision)], {
+      env: codex.env, signal, timeout: 2_000,
+    }), { stderr: /正在生成草稿/ });
+    assert.equal((await codex.calls()).length, 2, '同一项目在生成中只调用一次 Codex');
+    assert.deepEqual(await json(url), failed, '正在生成时仍能读取原项目');
+  } finally {
+    await codex.release();
+  }
+  const generated = await retry(async () => {
+    const item = await json(url);
+    return item.revision === failed.revision + 1 && item;
+  }, '重试成功并真正保存草稿', signal);
+  assert.deepEqual(generated.draft, { ...draft, shots: draft.shots.map((shot) => ({
+    ...shot, reference_asset_ids: [], takes: [], selected_take_id: null,
+  })) });
+  assert.equal(generated.premise, premise);
+  assert((await codex.calls())[1].prompt.trimEnd().endsWith(premise));
+  await page.until(`!document.querySelector('#work-status').textContent
+    && !document.querySelector(${JSON.stringify(failure)}) && !document.querySelector(${JSON.stringify(generate)})`, '成功后清除错误并显示已生成草稿');
   await page.send('Page.reload');
   await page.until(`document.querySelectorAll('.overview-clip').length === 2`, '总览显示两镜');
   const summary = await page.evaluate(`document.querySelector('.overview-summary').textContent`);
   assert.match(summary, /2 镜/);
   assert.match(summary, /00:03/);
   assert.match(await page.evaluate(`document.querySelector('.overview-cast .overview-label').textContent`), /操作者/);
+  assert.deepEqual(await json(url), generated);
   return url;
 }
 
@@ -1596,7 +1704,7 @@ async function verifyAdjacentMarkers(page, project) {
   }
 }
 
-async function verifyEmptyPlanning(page, base) {
+async function verifyEmptyPlanning(page, base, codex) {
   await page.send('Emulation.clearDeviceMetricsOverride');
   const project = await createProject(page, base, '.app-header [data-action="new-project"]', '第一镜之前的规划');
   const created = await json(project);
@@ -1616,6 +1724,12 @@ async function verifyEmptyPlanning(page, base) {
   const withLocation = await saveTimelineForm(page, project, 'new-entity', { name: locationName, description: '空工作台' });
   const [location] = withLocation.draft.locations;
   assert.equal(location.name, locationName);
+  const callsBeforePlanningCheck = (await codex.calls()).length;
+  const denied = await requestDraft(project, withLocation.revision);
+  assert.equal(denied.status, 400);
+  assert.match((await denied.json()).error, /项目已有草稿/);
+  assert.equal((await codex.calls()).length, callsBeforePlanningCheck, '已有场景时在启动 Codex 前拒绝整套生成');
+  assert.deepEqual(await json(project), withLocation);
   await closeTimeline(page);
 
   await openGroup('scenes');
@@ -1817,7 +1931,9 @@ async function run() {
   try {
     const executable = await chromeExecutable();
     const media = await generateMedia(directory, env);
-    server = launch(binary, ['--data-dir', join(directory, 'projects'), 'serve', '--port', '0'], env);
+    const dataDir = join(directory, 'projects');
+    const codex = await prepareFakeCodex(directory, env);
+    server = launch(binary, ['--data-dir', dataDir, 'serve', '--port', '0'], codex.env);
     const base = await server.ready(/(http:\/\/127\.0\.0\.1:\d+)/, 'stdout', signal);
     const flags = ['--headless', '--disable-gpu', '--no-first-run', '--disable-breakpad',
       '--autoplay-policy=no-user-gesture-required', '--remote-debugging-port=0',
@@ -1831,7 +1947,7 @@ async function run() {
     page = new BrowserPage(tab.webSocketDebuggerUrl, signal);
     await page.connect();
     await verifyFileEntry(page);
-    const project = await prepareProject(page, base);
+    const project = await prepareProject(page, base, dataDir, codex);
     await verifyOverviewZoom(page);
     const alternateReference = await verifyPreview(page, media);
     await verifyReview(page, project, media, alternateReference);
@@ -1846,7 +1962,7 @@ async function run() {
     await verifyAdjacentMarkers(page, project);
     const saved = await json(project);
     assert.equal(saved.assets.length, 8);
-    await verifyEmptyPlanning(page, base);
+    await verifyEmptyPlanning(page, base, codex);
     await verifyPreviewAudioWindow(page, base, media);
     await verifyReviewReadiness(page, base, directory, media, env);
     await verifySharedBatchReview(page, base, directory, media, env);
@@ -1874,7 +1990,7 @@ for (const [name, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
 try {
   await run();
   signal.throwIfAborted();
-  console.log('项目创建、空总览规划、时间轴及自定义轨、主参考图、并发保存、离开编辑保护、生成批次及共用原片、有声预演及音轨加载、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
+  console.log('项目创建、一键草稿及重试、空总览规划、时间轴及自定义轨、主参考图、并发保存、离开编辑保护、生成批次及共用原片、有声预演及音轨加载、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
 } catch (error) {
   console.error(signal.aborted ? signal.reason.message : error);
   process.exitCode ||= 1;

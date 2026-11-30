@@ -323,6 +323,14 @@ small { font-size: 12px; }
 .sidebar-empty { color: var(--muted); padding: 3px 16px 18px; font-size: 13px; }
 
 .main-panel { min-width: 0; padding: 22px 22px 26px; }
+.draft-generation-error {
+  padding: 10px 12px;
+  border: 1px solid #a77772;
+  border-radius: var(--radius);
+  background: #322526;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
 .edit-checklist {
   margin-bottom: 15px;
   padding: 9px 12px;

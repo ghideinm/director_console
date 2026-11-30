@@ -46,6 +46,7 @@ let busy = false;
 let notificationTimeout = 0;
 let unloadGuard = false;
 let exportConflict: { projectId: string; seen: number; latest: string | null } | null = null;
+let draftFailure: { projectId: string; message: string } | null = null;
 
 type RevisionWrite = (revision: number) => Promise<void>;
 
@@ -72,7 +73,7 @@ function shots(): Shot[] { return project?.draft?.shots ?? []; }
 function hasDraft(): boolean {
   if (!project) return false;
   const { outline, shots, scenes, locations, characters } = project.draft;
-  return !!(outline || shots.length || scenes.length || locations.length || characters.length);
+  return !!(outline.trim() || shots.length || scenes.length || locations.length || characters.length);
 }
 
 function activeShot(): Shot | undefined { return shots().find((shot) => shot.id === selectedShotId); }
@@ -212,6 +213,7 @@ function setProject(item: Project): void {
   preview.pause();
   if (exportConflict && (exportConflict.projectId !== item.id || exportConflict.seen !== item.revision)) exportConflict = null;
   if (project?.id !== item.id) {
+    draftFailure = null;
     const reviewShot = item.draft.shots.find((shot) => shot.selected_take_id)
       ?? item.draft.shots.find((shot) => shot.takes.length > 0);
     selectedShotId = reviewShot?.id ?? null;
@@ -446,7 +448,10 @@ function draftView(): string {
   const draft = project!.draft;
   const shot = activeShot();
   if (!hasDraft()) {
-    return `<div class="stack"><div class="editor-bar"><h1>剧情与分镜</h1></div>${projectEditor()}<p class="description">生成草稿后，可以逐项调整场次、人物、场景和镜头要求。</p></div>`;
+    const failure = draftFailure?.projectId === project!.id ? draftFailure.message : '';
+    return `<div class="stack"><div class="editor-bar"><h1>剧情与分镜</h1></div>${projectEditor()}
+      <p class="draft-generation-error" data-draft-error role="alert" ${failure ? '' : 'hidden'}>${escapeHtml(failure)}</p>
+      <div class="actions"><button class="button" type="button" data-action="tab" data-tab="overview">从总览手动搭建</button></div></div>`;
   }
   return `<div class="stack"><div class="editor-bar"><h1>剧情与分镜</h1></div>
     ${shot ? shotEditor(shot, draft) : ''}
@@ -540,24 +545,40 @@ function render(): void {
 }
 
 function generateDraft(): Promise<void> {
+  if (!project || hasDraft()) return Promise.resolve();
   const input = app.querySelector<HTMLFormElement>('form[data-form=project]');
+  if (input && !input.reportValidity()) return Promise.resolve();
   if (!confirmLeavingEditors(input ?? undefined)) return Promise.resolve();
-  return work('正在生成草稿…', async () => {
-    let item = project!;
-    if (input && !input.reportValidity()) return;
-    if (input) {
-      const fields = new FormData(input);
-      const title = formValue(fields, 'title');
-      const premise = formValue(fields, 'premise');
-      if (title !== item.title || premise !== item.premise) {
-        const change: Change = { type: 'update_project', title, premise };
-        item = await request<Project>(`${projectUrl(item.id)}/changes`, 'POST', { expected_revision: item.revision, change });
-        setProject(item);
-      }
+  const base = project;
+  const showFailure = (message: string) => {
+    draftFailure = message ? { projectId: base.id, message } : null;
+    const notice = app.querySelector<HTMLElement>('[data-draft-error]');
+    if (notice) {
+      notice.textContent = message;
+      notice.hidden = !message;
     }
-    const drafted = await request<Project>(`${projectUrl(item.id)}/draft`, 'POST', { expected_revision: item.revision });
-    setProject(drafted);
-    notify('草稿已生成');
+  };
+  return work('正在生成草稿…', async () => {
+    showFailure('');
+    let item = base;
+    try {
+      if (input) {
+        const fields = new FormData(input);
+        const title = formValue(fields, 'title');
+        const premise = formValue(fields, 'premise');
+        if (title !== item.title || premise !== item.premise) {
+          const change: Change = { type: 'update_project', title, premise };
+          item = await request<Project>(`${projectUrl(item.id)}/changes`, 'POST', { expected_revision: item.revision, change });
+          setProject(item);
+        }
+      }
+      const drafted = await request<Project>(`${projectUrl(item.id)}/draft`, 'POST', { expected_revision: item.revision });
+      setProject(drafted);
+      notify('草稿已生成');
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 409) throw error;
+      showFailure(error instanceof Error ? error.message : String(error));
+    }
   });
 }
 

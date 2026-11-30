@@ -178,6 +178,7 @@ fn print_json(value: &impl Serialize) -> anyhow::Result<()> {
 }
 
 fn generate_draft(store: &Store, id: &str, expected_revision: u64) -> Result<Project, StoreError> {
+    let _draft_lock = store.lock_draft(id)?;
     let project = store.load(id)?;
     if project.revision != expected_revision {
         return Err(StoreError::Conflict {
@@ -185,8 +186,10 @@ fn generate_draft(store: &Store, id: &str, expected_revision: u64) -> Result<Pro
             actual: project.revision,
         });
     }
-    if !project.draft.shots.is_empty() {
-        return Err(StoreError::Invalid("项目已有分镜，请直接编辑草稿".into()));
+    if !project.draft.is_empty() {
+        return Err(StoreError::Invalid(
+            "项目已有草稿，请在现有草稿上编辑".into(),
+        ));
     }
     if project.premise.trim().is_empty() {
         return Err(StoreError::Invalid("请输入剧情梗概".into()));

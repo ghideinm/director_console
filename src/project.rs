@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ type Result<T> = std::result::Result<T, StoreError>;
 #[derive(Debug)]
 pub enum StoreError {
     Conflict { expected: u64, actual: u64 },
+    DraftInProgress,
     NotFound,
     Invalid(String),
     Other(anyhow::Error),
@@ -31,6 +32,7 @@ impl fmt::Display for StoreError {
                     "项目已更新（提交版本 {expected}，当前版本 {actual}），请刷新后再试"
                 )
             }
+            Self::DraftInProgress => f.write_str("此项目正在生成草稿，请等待当前生成结束后再试"),
             Self::NotFound => f.write_str("项目不存在"),
             Self::Invalid(message) => f.write_str(message),
             Self::Other(error) => error.fmt(f),
@@ -470,6 +472,23 @@ impl Store {
         read_project(&self.connection(id)?)
     }
 
+    pub fn lock_draft(&self, id: &str) -> Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.project_dir(id)?.join(".draft.lock"))
+            .context("无法打开草稿生成锁")?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(TryLockError::WouldBlock) => Err(StoreError::DraftInProgress),
+            Err(TryLockError::Error(error)) => Err(anyhow::Error::new(error)
+                .context("无法获取草稿生成锁")
+                .into()),
+        }
+    }
+
     pub fn apply(&self, id: &str, expected_revision: u64, change: Change) -> Result<Project> {
         let mut connection = self.connection(id)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -530,6 +549,14 @@ fn read_project(connection: &Connection) -> Result<Project> {
 }
 
 impl Draft {
+    pub fn is_empty(&self) -> bool {
+        self.outline.trim().is_empty()
+            && self.shots.is_empty()
+            && self.scenes.is_empty()
+            && self.characters.is_empty()
+            && self.locations.is_empty()
+    }
+
     pub fn validate(&self) -> Result<()> {
         let characters = collect_ids(self.characters.iter().map(|item| &item.id), "人物")?;
         let locations = collect_ids(self.locations.iter().map(|item| &item.id), "场景")?;
@@ -586,12 +613,7 @@ impl Project {
                 self.premise = premise;
             }
             Change::SetDraft { draft } => {
-                if !self.draft.outline.trim().is_empty()
-                    || !self.draft.shots.is_empty()
-                    || !self.draft.scenes.is_empty()
-                    || !self.draft.characters.is_empty()
-                    || !self.draft.locations.is_empty()
-                {
+                if !self.draft.is_empty() {
                     return Err(invalid("项目已有草稿，请在现有草稿上编辑"));
                 }
                 nonempty(&draft.outline, "剧情大纲")?;

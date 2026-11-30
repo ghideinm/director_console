@@ -51,6 +51,7 @@ impl From<StoreError> for ApiError {
             StoreError::Conflict { expected, actual } => {
                 Self::RevisionConflict { expected, actual }
             }
+            StoreError::DraftInProgress => Self::Message(StatusCode::LOCKED, error.to_string()),
             StoreError::Invalid(_) => Self::invalid(error.to_string()),
             StoreError::Other(error) => Self::internal(error),
         }
@@ -60,6 +61,11 @@ impl From<StoreError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         match self {
+            Self::Message(StatusCode::LOCKED, message) => (
+                StatusCode::LOCKED,
+                Json(json!({ "error": message, "code": "draft_in_progress" })),
+            )
+                .into_response(),
             Self::Message(status, message) => {
                 (status, Json(json!({ "error": message }))).into_response()
             }
