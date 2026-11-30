@@ -52,12 +52,15 @@ export interface GenerationBatch {
   segments: GenerationSegment[];
   handoffs: GenerationHandoff[];
 }
-export interface Project extends ProjectSummary { premise: string; fps: number; draft: Draft; assets: Asset[]; audio: AudioCue[]; generation_batches: GenerationBatch[] }
+export interface CustomTrackEntry { shot_id: string; label: string }
+export interface CustomTrack { id: string; title: string; entries: CustomTrackEntry[] }
+export interface Project extends ProjectSummary { premise: string; fps: number; draft: Draft; assets: Asset[]; audio: AudioCue[]; generation_batches: GenerationBatch[]; custom_tracks: CustomTrack[] }
 export interface TimedShot { shot: Shot; start: number; end: number }
 interface SceneGroup { scene: Scene; shots: Shot[]; start: number; end: number }
 export type Change =
   | { type: 'edit_draft'; draft: Draft }
   | { type: 'set_generation_batches'; batches: GenerationBatch[] }
+  | { type: 'set_custom_tracks'; tracks: CustomTrack[] }
   | { type: 'update_project'; title: string; premise: string }
   | { type: 'remove_reference'; shot_id: string; asset_id: string }
   | { type: 'move_audio'; cue_id: string; offset_frames: number }

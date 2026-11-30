@@ -1,3 +1,4 @@
+import { bindCustomTrackEditor, customTrackDialog, readCustomTrack } from './modules/custom-tracks.js';
 import { bindGenerationEditor, generationView, readGenerationBatch } from './modules/generation.js';
 import { overviewView, zoomOverview } from './modules/overview.js';
 import { audioPanel, Preview, previewView } from './modules/preview.js';
@@ -62,6 +63,12 @@ async function request<T>(url: string, method = 'GET', body?: object): Promise<T
 }
 
 function notify(message: string, error = false): void {
+  const editorError = error && app.querySelector<HTMLElement>('#custom-track-dialog[open] [data-custom-track-error]');
+  if (editorError) {
+    editorError.textContent = message;
+    editorError.hidden = false;
+    return;
+  }
   clearTimeout(notificationTimeout);
   const notification = document.createElement('div');
   notification.className = `notification${error ? ' error' : ''}`;
@@ -108,6 +115,7 @@ function setProject(item: Project): void {
     tab = item.draft.shots.length ? 'overview' : 'draft';
   }
   item.generation_batches ??= [];
+  item.custom_tracks ??= [];
   project = item;
   selectedShotId = (activeShot() ?? shots()[0])?.id ?? null;
   selectedTakeId = activeTake()?.id ?? null;
@@ -120,7 +128,7 @@ function setProject(item: Project): void {
   render();
 }
 
-function saveChange(change: Change, message = '已保存', focus?: { shotId?: string; batchId?: string | null }): Promise<void> {
+function saveChange(change: Change, message = '已保存', focus?: { shotId?: string; batchId?: string | null; trackId?: string | null }): Promise<void> {
   const item = project!;
   return work('正在保存', async () => {
     const updated = await request<Project>(`${projectUrl(item.id)}/changes`, 'POST', {
@@ -130,6 +138,10 @@ function saveChange(change: Change, message = '已保存', focus?: { shotId?: st
     if (focus?.shotId) selectedShotId = focus.shotId;
     if (focus?.batchId !== undefined) selectedBatchId = focus.batchId;
     setProject(updated);
+    if (focus?.trackId !== undefined) {
+      const selector = focus.trackId ? `.overview-custom-label[data-id="${CSS.escape(focus.trackId)}"]` : '[data-action=custom-track-new]';
+      app.querySelector<HTMLElement>(selector)?.focus();
+    }
     notify(message);
   });
 }
@@ -409,12 +421,39 @@ function addShot(sceneId: string, after?: string): void {
 
 function formValue(form: FormData, name: string): string { return String(form.get(name) ?? '').trim(); }
 
+function openCustomTrackEditor(trigger: HTMLButtonElement, trackId?: string): void {
+  if (!project || tab !== 'overview') return;
+  const track = project.custom_tracks.find((entry) => entry.id === trackId);
+  if (trackId && !track) return;
+  app.querySelector('#custom-track-dialog')?.remove();
+  const shotId = trigger.dataset.shotId;
+  app.insertAdjacentHTML('beforeend', customTrackDialog(project, track, shotId ?? selectedShotId ?? undefined));
+  const dialog = app.querySelector<HTMLDialogElement>('#custom-track-dialog')!;
+  bindCustomTrackEditor(dialog, project);
+  dialog.addEventListener('close', () => {
+    dialog.remove();
+    trigger.focus({ preventScroll: true });
+  }, { once: true });
+  dialog.showModal();
+  if (shotId) dialog.querySelector<HTMLInputElement>(`.custom-track-entry[data-shot-id="${CSS.escape(shotId)}"] [name=label]`)?.focus();
+}
+
 function submitEditor(form: HTMLFormElement): void {
   if (!project) return;
   const fields = new FormData(form);
   const id = form.dataset.id;
   const get = (key: string) => formValue(fields, key);
   const kind = form.dataset.form;
+  if (kind === 'custom-track') {
+    const track = readCustomTrack(form);
+    if (!track) return;
+    const tracks = project.custom_tracks.slice();
+    const index = tracks.findIndex((entry) => entry.id === track.id);
+    if (index < 0) tracks.push(track);
+    else tracks[index] = track;
+    void saveChange({ type: 'set_custom_tracks', tracks }, '轨道已保存', { trackId: track.id });
+    return;
+  }
   if (kind === 'generation-batch') {
     const batch = readGenerationBatch(form, project);
     if (!batch) return;
@@ -506,6 +545,17 @@ document.addEventListener('click', (event) => {
     case 'overview-zoom-in': overviewZoom = zoomOverview(app, overviewZoom, overviewZoom + 1); break;
     case 'overview-zoom-out': overviewZoom = zoomOverview(app, overviewZoom, overviewZoom - 1); break;
     case 'overview-zoom-fit': overviewZoom = zoomOverview(app, overviewZoom, 0); break;
+    case 'custom-track-new': openCustomTrackEditor(button); break;
+    case 'custom-track-edit': if (id) openCustomTrackEditor(button, id); break;
+    case 'custom-track-close': button.closest('dialog')?.close(); break;
+    case 'custom-track-delete': {
+      const track = project?.custom_tracks.find((entry) => entry.id === id);
+      if (track && project && window.confirm(`删除轨道「${track.title}」及其标注？`)) {
+        const tracks = project.custom_tracks.filter((entry) => entry.id !== track.id);
+        void saveChange({ type: 'set_custom_tracks', tracks }, '轨道已删除', { trackId: null });
+      }
+      break;
+    }
     case 'generation-new': selectedBatchId = ''; render(); break;
     case 'generation-select':
       if (id) {
@@ -604,7 +654,7 @@ picker.addEventListener('change', (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
-  if (busy || !project || tab === 'generation' || projectDialog.open || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+  if (busy || !project || tab === 'generation' || document.querySelector('dialog[open]') || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
   if (event.target instanceof Element && event.target.closest('button,input,select,textarea,a,video,summary')) return;
   if (tab === 'preview' && event.code === 'Space' && shots().length) {
     event.preventDefault();

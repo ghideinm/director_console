@@ -86,6 +86,27 @@ function overviewGeneration(item: Project, timing: TimedShot[], total: number, s
   return rows ? `<div role="group" aria-label="生成批次" class="overview-generation-tracks">${rows}</div>` : '';
 }
 
+function overviewCustomTracks(item: Project, timing: TimedShot[], total: number, selectedShotId?: string): string {
+  if (!item.custom_tracks.length) return '';
+  const byShot = new Map(timing.map((part) => [part.shot.id, part]));
+  const rows = item.custom_tracks.map((track) => {
+    const id = escapeHtml(track.id);
+    const name = escapeHtml(track.title);
+    const markers = track.entries.flatMap((entry) => {
+      const part = byShot.get(entry.shot_id);
+      if (!part) return [];
+      const label = escapeHtml(entry.label || entry.shot_id);
+      const description = escapeHtml(`${track.title} · ${entry.shot_id}${entry.label ? ` · ${entry.label}` : ''}`);
+      return `<button type="button" class="overview-segment overview-custom-marker" style="${trackPosition(part.start, part.end, total)}"
+        data-action="custom-track-edit" data-id="${id}" data-shot-id="${escapeHtml(entry.shot_id)}" aria-current="${selectedShotId === entry.shot_id}"
+        title="${description}" aria-label="${description}" aria-haspopup="dialog">${label}</button>`;
+    }).join('');
+    return `<div class="overview-row overview-custom" data-track-id="${id}"><button type="button" class="overview-label overview-custom-label"
+      data-action="custom-track-edit" data-id="${id}" title="编辑轨道 ${name}" aria-label="编辑轨道 ${name}" aria-haspopup="dialog">${name}</button><div class="overview-track">${markers}</div></div>`;
+  }).join('');
+  return `<div role="group" aria-label="自定义轨道" class="overview-custom-tracks">${rows}</div>`;
+}
+
 function overviewAudio(item: Project, timing: TimedShot[], total: number, selectedShotId?: string): string {
   const byShot = new Map(timing.map((part) => [part.shot.id, part]));
   const cues = item.audio.flatMap((cue) => {
@@ -172,9 +193,10 @@ export function overviewView(item: Project, shot: Shot | undefined, zoom: number
       <input type="range" id="overview-zoom-range" min="0" max="${lastZoomStep}" value="${zoom}" aria-label="缩放倍率" aria-valuetext="${zoomLabel(zoom)}">
       <button type="button" class="button button-small" data-action="overview-zoom-in" aria-label="放大时间轴" ${zoom === lastZoomStep ? 'disabled' : ''}>+</button>
       <output id="overview-zoom-value" for="overview-zoom-range">${zoomLabel(zoom)}</output>
-      <button type="button" class="button button-small" data-action="overview-zoom-fit" aria-pressed="${zoom === 0}">全览</button></div></div></div>
+      <button type="button" class="button button-small" data-action="overview-zoom-fit" aria-pressed="${zoom === 0}">全览</button></div>
+      <button type="button" class="button" data-action="custom-track-new" aria-haspopup="dialog">＋ 添加轨道</button></div></div>
     <div class="overview-viewport" aria-label="全片时间轴" role="region" tabindex="0"><div class="overview-board" data-duration-ms="${durationMs}" style="--overview-scale:${scale};--overview-grid:${ruler.grid}">
-      ${overviewTrack('时间', ruler.ticks, 'ruler')}${overviewTrack('场次', sceneBands, 'scenes')}${overviewTrack('分镜', clips, 'clips')}${overviewGeneration(item, timing, total, selectedShotId)}${overviewTrack('参考图', references, 'references')}
+      ${overviewTrack('时间', ruler.ticks, 'ruler')}${overviewTrack('场次', sceneBands, 'scenes')}${overviewTrack('分镜', clips, 'clips')}${overviewGeneration(item, timing, total, selectedShotId)}${overviewCustomTracks(item, timing, total, selectedShotId)}${overviewTrack('参考图', references, 'references')}
       ${overviewTrack('视频审查', review, 'reviews')}${overviewAudio(item, timing, total, selectedShotId)}${cast}
     </div></div>${overviewDetail(item, shot ?? timing[0]!.shot)}</main>`;
 }

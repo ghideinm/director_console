@@ -268,15 +268,14 @@ fn review_versions_and_comments_survive_draft_edit_and_reopen() {
 }
 
 #[test]
-fn old_projects_default_to_no_generation_batches() {
+fn old_projects_default_to_no_generation_batches_or_custom_tracks() {
     let directory = TestDirectory::default();
     let store = directory.store();
     let initial = project(&store);
     let mut old_document = serde_json::to_value(&initial).unwrap();
-    old_document
-        .as_object_mut()
-        .unwrap()
-        .remove("generation_batches");
+    let fields = old_document.as_object_mut().unwrap();
+    fields.remove("generation_batches");
+    fields.remove("custom_tracks");
     store
         .connection(&initial.id)
         .unwrap()
@@ -288,7 +287,98 @@ fn old_projects_default_to_no_generation_batches() {
 
     let loaded = store.load(&initial.id).unwrap();
     assert!(loaded.generation_batches.is_empty());
+    assert!(loaded.custom_tracks.is_empty());
     assert_eq!(loaded.revision, initial.revision);
+}
+
+#[test]
+fn custom_tracks_remain_project_local_and_survive_reopen_and_shot_removal() {
+    let directory = TestDirectory::default();
+    let store = directory.store();
+    let initial = project(&store);
+    let independent = project(&store);
+    let change = serde_json::from_value(serde_json::json!({
+        "type": "set_custom_tracks",
+        "tracks": [
+            {
+                "id": "lighting",
+                "title": " 灯光核对 ",
+                "entries": [{"shot_id": "S01", "label": " 开灯 "}]
+            },
+            {"id": "lighting2", "title": "灯光核对", "entries": []}
+        ]
+    }))
+    .unwrap();
+    let saved = apply(&store, &initial, change);
+    let reopened = directory.store().load(&saved.id).unwrap();
+    assert_eq!(reopened.custom_tracks[0].title, "灯光核对");
+    assert_eq!(reopened.custom_tracks[0].entries[0].label, "开灯");
+    assert!(reopened.custom_tracks[1].entries.is_empty());
+    assert!(
+        store
+            .load(&independent.id)
+            .unwrap()
+            .custom_tracks
+            .is_empty()
+    );
+
+    let mut draft = reopened.draft.clone();
+    draft.shots.retain(|shot| shot.id != "S01");
+    let updated = apply(&store, &reopened, Change::EditDraft { draft });
+    assert_eq!(updated.custom_tracks[0].id, "lighting");
+    assert!(updated.custom_tracks[0].entries.is_empty());
+    assert_eq!(updated.custom_tracks[1].id, "lighting2");
+}
+
+#[test]
+fn invalid_custom_tracks_do_not_replace_saved_tracks() {
+    let directory = TestDirectory::default();
+    let store = directory.store();
+    let initial = project(&store);
+    let saved = apply(
+        &store,
+        &initial,
+        Change::SetCustomTracks {
+            tracks: vec![CustomTrack {
+                id: "lighting".into(),
+                title: "灯光".into(),
+                entries: Vec::new(),
+            }],
+        },
+    );
+    let invalid_tracks = [
+        (
+            serde_json::json!([{"id": "missing", "title": "缺失关联", "entries": [{"shot_id": "unknown"}]}]),
+            "不存在",
+        ),
+        (
+            serde_json::json!([{"id": "repeat", "title": "重复关联", "entries": [{"shot_id": "S01"}, {"shot_id": "S01"}]}]),
+            "重复包含镜头",
+        ),
+        (
+            serde_json::json!([{"id": "same", "title": "轨道一"}, {"id": "same", "title": "轨道二"}]),
+            "ID same 重复",
+        ),
+        (
+            serde_json::json!([{"id": "no-title", "title": "  "}]),
+            "名称不能为空",
+        ),
+    ];
+    for (tracks, reason) in invalid_tracks {
+        let change = serde_json::from_value(serde_json::json!({
+            "type": "set_custom_tracks",
+            "tracks": tracks
+        }))
+        .unwrap();
+        assert!(matches!(
+            store.apply(&saved.id, saved.revision, change),
+            Err(StoreError::Invalid(message)) if message.contains(reason)
+        ));
+    }
+
+    let reopened = store.load(&saved.id).unwrap();
+    assert_eq!(reopened.revision, saved.revision);
+    assert_eq!(reopened.custom_tracks[0].id, "lighting");
 }
 
 #[test]

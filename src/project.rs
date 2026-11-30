@@ -77,6 +77,8 @@ pub struct Project {
     pub audio: Vec<AudioCue>,
     #[serde(default)]
     pub generation_batches: Vec<GenerationBatch>,
+    #[serde(default)]
+    pub custom_tracks: Vec<CustomTrack>,
 }
 
 #[derive(Debug, Serialize)]
@@ -196,6 +198,21 @@ pub struct FrameHandoff {
     pub head_asset_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CustomTrack {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub entries: Vec<CustomTrackEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CustomTrackEntry {
+    pub shot_id: String,
+    #[serde(default)]
+    pub label: String,
+}
+
 impl FrameHandoff {
     pub fn anchor_ids(&self) -> impl Iterator<Item = &str> {
         self.tail_asset_id
@@ -252,6 +269,9 @@ pub enum Change {
     },
     SetGenerationBatches {
         batches: Vec<GenerationBatch>,
+    },
+    SetCustomTracks {
+        tracks: Vec<CustomTrack>,
     },
     AddAsset {
         asset: Asset,
@@ -355,6 +375,7 @@ impl Store {
             assets: Vec::new(),
             audio: Vec::new(),
             generation_batches: Vec::new(),
+            custom_tracks: Vec::new(),
         };
         let pending = self.root.join(format!(".create-{}", project.id));
         fs::create_dir(&pending).context("创建项目目录")?;
@@ -519,6 +540,7 @@ impl Project {
                 self.validate_generation_batches(&batches)?;
                 self.generation_batches = batches;
             }
+            Change::SetCustomTracks { tracks } => self.set_custom_tracks(tracks)?,
             Change::AddAsset { asset, attach } => {
                 self.add_asset(asset, attach)?;
             }
@@ -599,6 +621,39 @@ impl Project {
         Ok(())
     }
 
+    fn set_custom_tracks(&mut self, mut tracks: Vec<CustomTrack>) -> Result<()> {
+        collect_ids(tracks.iter().map(|track| &track.id), "自定义轨道")?;
+        let shot_ids: HashSet<_> = self
+            .draft
+            .shots
+            .iter()
+            .map(|shot| shot.id.as_str())
+            .collect();
+        for track in &mut tracks {
+            nonempty(&track.title, "自定义轨道名称")?;
+            track.title = track.title.trim().to_owned();
+            let mut entries = HashSet::new();
+            for entry in &mut track.entries {
+                let shot_id = entry.shot_id.as_str();
+                if !shot_ids.contains(shot_id) {
+                    return Err(invalid(format!(
+                        "自定义轨道 {} 的镜头 {shot_id} 不存在",
+                        track.title
+                    )));
+                }
+                if !entries.insert(shot_id) {
+                    return Err(invalid(format!(
+                        "自定义轨道 {} 重复包含镜头 {shot_id}",
+                        track.title
+                    )));
+                }
+                entry.label = entry.label.trim().to_owned();
+            }
+        }
+        self.custom_tracks = tracks;
+        Ok(())
+    }
+
     fn update_draft(&mut self, mut draft: Draft) -> Result<()> {
         draft.validate()?;
         let new_lengths: HashMap<_, _> = draft
@@ -645,6 +700,11 @@ impl Project {
             }
         }
 
+        for track in &mut self.custom_tracks {
+            track
+                .entries
+                .retain(|entry| new_lengths.contains_key(entry.shot_id.as_str()));
+        }
         for shot in &mut draft.shots {
             if let Some(old) = old_shots.get(shot.id.as_str()) {
                 shot.reference_asset_ids

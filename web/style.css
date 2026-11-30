@@ -211,6 +211,11 @@ small { font-size: 12px; }
 }
 .overview-handoff.reverse::before { left: auto; right: -2px; }
 .overview-handoff.reverse::after { right: auto; left: -2px; transform: scaleX(-1); }
+.overview-custom-tracks { border-block: 1px solid var(--line-soft); }
+.overview-custom-label { border: 0; border-right: 1px solid var(--line); text-align: left; }
+.overview-custom-label:hover { background: var(--panel); color: var(--accent); }
+.overview-custom-label:focus-visible { outline-offset: -2px; }
+.overview-custom-marker { background: #42392b; color: #f0d6ae; }
 .overview-audio-clip { background: #20373a; color: #b8dddd; }
 .overview-appearance { background: #293344; color: #c1d4f1; font-size: 11px; }
 .overview-empty-track { display: block; padding: 5px 8px; color: var(--muted); font-size: 12px; }
@@ -409,6 +414,15 @@ input[type=checkbox] { accent-color: var(--accent); }
 dialog { width: min(510px, calc(100vw - 24px)); color: var(--text); padding: 22px; border: 1px solid #505763; border-radius: 10px; background: var(--panel); box-shadow: 0 24px 90px #0009; }
 dialog::backdrop { background: #090b11d4; }
 .dialog-actions { justify-content: flex-end; }
+.custom-track-dialog { width: min(560px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); overflow-y: auto; }
+.custom-track-add, .custom-track-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 9px; }
+.custom-track-entries { display: grid; gap: 9px; list-style: none; margin: 0; padding: 0; }
+.custom-track-entries:empty { display: none; }
+.custom-track-entry { padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--inset); }
+.custom-track-shot { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.custom-track-error { color: var(--revision); }
+.custom-track-actions { justify-content: flex-end; }
+.custom-track-delete { margin-right: auto; }
 .reference-preview { width: min(1120px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); padding: clamp(12px, 2vw, 20px); }
 .reference-preview .button-icon { flex-shrink: 0; }
 .reference-preview-stage { display: grid; place-items: center; min-height: 72px; margin: 12px 0; border-radius: 6px; background: var(--inset); }

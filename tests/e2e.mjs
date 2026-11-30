@@ -93,6 +93,7 @@ async function prepareProject(page, base) {
   const created = await json(url);
   assert.equal(created.title, title);
   assert.deepEqual(created.draft.shots, []);
+  assert.deepEqual(created.custom_tracks, []);
   // Use the same API as the live UI to save a fixed draft without invoking Codex.
   await json(`${url}/changes`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -413,6 +414,76 @@ async function verifyGenerationBatch(page, project) {
   assert.equal(await page.evaluate(`document.querySelectorAll('.overview-handoff').length`), 0);
 }
 
+async function verifyCustomTrack(page, project) {
+  // A third shot lets the two markers leave an actual gap on the overview timeline.
+  await page.click('[data-action="tab"][data-tab="draft"]');
+  await page.click('.shot-item[data-id="S02"]');
+  await page.click('button[data-action="add-shot"][data-after="S02"]');
+  await page.until(`document.querySelector('.shot-item[data-id="S03"]') && !document.querySelector('#work-status').textContent`, '增加用于非连续标注的第三镜');
+  await page.click('[data-action="tab"][data-tab="overview"]');
+  const existingRows = `Array.from(document.querySelectorAll('.overview-row:not(.overview-custom)'), (row) => row.querySelector('.overview-label').textContent.trim())`;
+  const standardLanes = await page.evaluate(existingRows);
+  assert.equal(await page.evaluate(`document.querySelectorAll('.overview-custom').length`), 0);
+
+  await page.click('[data-action="custom-track-new"]');
+  await page.until(`document.querySelector('#custom-track-dialog[open]')`, '在总览直接打开新增轨道');
+  assert.equal(await page.evaluate(`document.querySelectorAll('.custom-track-entry').length`), 0);
+  const trackForm = 'form[data-form="custom-track"]';
+  const trackTitle = '分镜校对';
+  const entries = [{ shot_id: 'S01', label: '核对人物位置' }, { shot_id: 'S03', label: '检查收尾构图' }];
+  await page.evaluate(`document.querySelector(${JSON.stringify(trackForm)}).elements.title.value = ${JSON.stringify(trackTitle)}`);
+  await page.evaluate(`document.querySelector(${JSON.stringify(trackForm)}).requestSubmit()`);
+  await page.until(`document.querySelector('.overview-custom-label') && !document.querySelector('#custom-track-dialog[open]')`, '空轨也能保存并显示');
+  const [emptyTrack] = (await json(project)).custom_tracks;
+  assert.equal(emptyTrack.title, trackTitle);
+  assert.deepEqual(emptyTrack.entries, []);
+  await page.click('.overview-custom-label');
+  for (const { shot_id: shotId, label } of entries) {
+    await page.evaluate(`(() => {
+      const select = document.querySelector(${JSON.stringify(trackForm)}).elements.add_shot;
+      select.value = ${JSON.stringify(shotId)};
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await page.click('[data-custom-action="add-shot"]');
+    const field = `.custom-track-entry[data-shot-id="${shotId}"] [name="label"]`;
+    await page.evaluate(`document.querySelector(${JSON.stringify(field)}).value = ${JSON.stringify(label)}`);
+  }
+  await page.evaluate(`document.querySelector(${JSON.stringify(trackForm)}).requestSubmit()`);
+  await page.until(`document.querySelectorAll('.overview-custom-marker').length === 2 && !document.querySelector('#custom-track-dialog[open]')`, '保存时关闭编辑并显示两处标注');
+
+  const { custom_tracks: tracks } = await json(project);
+  assert.equal(tracks.length, 1);
+  const [track] = tracks;
+  assert.equal(track.id, emptyTrack.id);
+  assert.equal(track.title, trackTitle);
+  assert.deepEqual(track.entries, entries);
+  const trackLabel = `.overview-custom[data-track-id="${track.id}"] .overview-custom-label`;
+  assert.equal(await page.evaluate(`document.querySelector(${JSON.stringify(trackLabel)})?.textContent.trim()`), trackTitle);
+  const markers = await page.evaluate(`Array.from(document.querySelectorAll('.overview-custom-marker'), (marker) => {
+    const clip = document.querySelector('.overview-clip[data-id="' + marker.dataset.shotId + '"]');
+    return {
+      shotId: marker.dataset.shotId,
+      label: marker.textContent.trim(),
+      aligned: ['--start', '--length'].every((property) => marker.style.getPropertyValue(property) === clip.style.getPropertyValue(property)),
+    };
+  })`);
+  assert.deepEqual(markers, entries.map(({ shot_id: shotId, label }) => ({ shotId, label, aligned: true })));
+  assert.deepEqual(await page.evaluate(existingRows), standardLanes);
+
+  await page.evaluate(`window.e2eBeforeTrackReload = true`);
+  await page.send('Page.reload');
+  await page.until(`!window.e2eBeforeTrackReload && document.querySelectorAll('.overview-custom-marker').length === 2`, '刷新后总览保留自定义轨');
+  await page.click('.overview-custom-marker[data-shot-id="S01"]');
+  assert.equal(await page.evaluate(`document.querySelector(${JSON.stringify(trackForm)}).elements.title.value`), trackTitle);
+  const updated = '确认人物站位';
+  await page.evaluate(`document.querySelector('.custom-track-entry[data-shot-id="S01"] [name="label"]').value = ${JSON.stringify(updated)}`);
+  await page.click('.custom-track-entry[data-shot-id="S03"] [data-custom-action="remove-shot"]');
+  await page.evaluate(`document.querySelector(${JSON.stringify(trackForm)}).requestSubmit()`);
+  await page.until(`document.querySelectorAll('.overview-custom-marker').length === 1 && !document.querySelector('#custom-track-dialog[open]')`, '保存编辑结果和移除标注');
+  assert.deepEqual((await json(project)).custom_tracks, [{ ...track, entries: [{ shot_id: 'S01', label: updated }] }]);
+  assert.deepEqual(await page.evaluate(existingRows), standardLanes);
+}
+
 async function run() {
   const directory = await mkdtemp(join(tmpdir(), 'director-console-e2e-'));
   const env = { ...process.env, TMPDIR: directory };
@@ -443,6 +514,7 @@ async function run() {
     await verifyReview(page, media, alternateReference);
     await verifyExport(page, directory, media, env);
     await verifyGenerationBatch(page, project);
+    await verifyCustomTrack(page, project);
     const saved = await json(project);
     assert.equal(saved.assets.length, 6);
     assert.deepEqual(page.exceptions, [], '浏览器运行异常');
@@ -469,7 +541,7 @@ for (const [name, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
 try {
   await run();
   signal.throwIfAborted();
-  console.log('项目创建、总览、生成批次与接力、有声预演、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
+  console.log('项目创建、总览及自定义轨、生成批次与接力、有声预演、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
 } catch (error) {
   console.error(signal.aborted ? signal.reason.message : error);
   process.exitCode ||= 1;
