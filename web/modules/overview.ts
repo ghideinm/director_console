@@ -3,6 +3,50 @@ import type { Project, Shot, TimedShot } from './project.js';
 import { videoPlayer } from './review.js';
 import { escapeHtml, frameSeconds, noShots, shotDetails, stagePlaceholder, statusClass, statuses, takeCode, timecode } from './view.js';
 
+const zoomFactors = [1, 1.25, 1.6, 2, 2.5, 3.2, 4, 5, 7, 10, 14];
+const lastZoomStep = zoomFactors.length - 1;
+
+function zoomLabel(step: number): string { return `${Math.round(zoomFactors[step] * 100)}%`; }
+
+function timelineRuler(durationMs: number, scale: number): { ticks: string; grid: string } {
+  const ideal = Math.max(250, durationMs / scale / 6);
+  const magnitude = 10 ** Math.floor(Math.log10(ideal));
+  const interval = [1, 2, 3, 5, 10].map((size) => size * magnitude).find((value) => value >= ideal)!;
+  const tick = (at: number, edge = '') => `<span class="overview-tick${edge}" style="--start:${at / durationMs * 100}%">${timecode(Math.round(at), Math.round(at) % 1000 !== 0)}</span>`;
+  const ticks = [tick(0, ' first')];
+  for (let at = interval; at < durationMs - interval / 2; at += interval) ticks.push(tick(at));
+  ticks.push(tick(durationMs, ' last'));
+  return { ticks: ticks.join(''), grid: `${Math.min(100, interval / durationMs * 100)}%` };
+}
+
+export function zoomOverview(root: HTMLElement, current: number, requested: number, clientX?: number): number {
+  const next = Math.max(0, Math.min(lastZoomStep, requested));
+  const viewport = root.querySelector<HTMLElement>('.overview-viewport');
+  if (!viewport || next === current) return current;
+  const board = viewport.querySelector<HTMLElement>('.overview-board')!;
+  const track = board.querySelector<HTMLElement>('.overview-ruler .overview-track')!;
+  const labelWidth = board.querySelector('.overview-ruler .overview-label')!.getBoundingClientRect().width;
+  const visibleWidth = viewport.clientWidth - labelWidth;
+  const anchor = clientX === undefined ? visibleWidth / 2
+    : Math.max(0, Math.min(visibleWidth, clientX - viewport.getBoundingClientRect().left - viewport.clientLeft - labelWidth));
+  const time = (viewport.scrollLeft + anchor) / track.getBoundingClientRect().width;
+  const scale = zoomFactors[next];
+  const ruler = timelineRuler(Number(board.dataset.durationMs), scale);
+  board.style.setProperty('--overview-scale', String(scale));
+  board.style.setProperty('--overview-grid', ruler.grid);
+  track.innerHTML = ruler.ticks;
+  viewport.scrollLeft = next === 0 ? 0 : time * track.getBoundingClientRect().width - anchor;
+
+  const range = root.querySelector<HTMLInputElement>('#overview-zoom-range')!;
+  range.value = String(next);
+  range.setAttribute('aria-valuetext', zoomLabel(next));
+  root.querySelector<HTMLOutputElement>('#overview-zoom-value')!.value = zoomLabel(next);
+  root.querySelector<HTMLButtonElement>('[data-action=overview-zoom-in]')!.disabled = next === lastZoomStep;
+  root.querySelector<HTMLButtonElement>('[data-action=overview-zoom-out]')!.disabled = next === 0;
+  root.querySelector('[data-action=overview-zoom-fit]')!.setAttribute('aria-pressed', String(next === 0));
+  return next;
+}
+
 function trackPosition(start: number, end: number, total: number): string {
   return `--start:${start / total * 100}%;--length:${(end - start) / total * 100}%`;
 }
@@ -57,18 +101,15 @@ function overviewDetail(item: Project, shot: Shot): string {
       ${art ? `<a href="${escapeHtml(mediaUrl(item, art.id))}" target="_blank" rel="noopener">${escapeHtml(art.name)}</a>` : '<span class="description">未关联</span>'}</div></div></div></section>`;
 }
 
-export function overviewView(item: Project, shot: Shot | undefined, expanded: boolean): string {
+export function overviewView(item: Project, shot: Shot | undefined, zoom: number): string {
   const selectedShotId = shot?.id;
   const timing = timedShots(item);
   const total = timing.at(-1)?.end ?? 0;
   if (!total) return noShots('生成草稿后，可在这里查看全片镜序和素材。');
   const scenes = sceneGroups(item, timing);
   const durationMs = total / item.fps * 1000;
-  const divisions = Math.min(6, Math.max(1, Math.floor(durationMs / 1000)));
-  const ruler = Array.from({ length: divisions + 1 }, (_, index) => {
-    const edge = index === 0 ? ' first' : index === divisions ? ' last' : '';
-    return `<span class="overview-tick${edge}" style="--start:${index / divisions * 100}%">${timecode(durationMs * index / divisions)}</span>`;
-  }).join('');
+  const scale = zoomFactors[zoom];
+  const ruler = timelineRuler(durationMs, scale);
   const sceneBands = scenes.map(({ scene, start, end, shots: clips }) =>
     overviewShot(selectedShotId, { shot: clips[0]!, start, end }, total, scene.title, escapeHtml(scene.title), 'overview-scene-band')).join('');
   const clips = timing.map((part) => {
@@ -98,14 +139,16 @@ export function overviewView(item: Project, shot: Shot | undefined, expanded: bo
   const pending = timing.filter(({ shot }) => shot.takes.some((take) => take.status === 'pending')).length;
   const selected = timing.filter(({ shot }) => shot.selected_take_id).length;
   const jumpOptions = timing.map(({ shot }) => `<option value="${escapeHtml(shot.id)}" ${shot.id === selectedShotId ? 'selected' : ''}>${escapeHtml(`${shot.id} · ${shot.title}`)}</option>`).join('');
-  const width = expanded ? `${Math.max(1080, timing.length * 92 + 100)}px` : '100%';
   return `<main class="overview" data-project="${escapeHtml(item.id)}"><div class="panel-heading overview-heading"><div><h1>${escapeHtml(item.title)}</h1>
     <p class="overview-summary"><span>${item.draft.scenes.length} 场</span><span>${timing.length} 镜</span><span>${timecode(durationMs)}</span><span>${item.fps} fps</span><span>待审 ${pending} 镜</span><span>已选 ${selected} 镜</span></p></div>
-    <div class="overview-controls"><select id="overview-shot-jump" aria-label="按镜号定位">${jumpOptions}</select><div class="overview-zoom" aria-label="时间轴范围">
-      <button type="button" class="button button-small" data-action="overview-zoom" data-expanded="false" aria-pressed="${!expanded}">全览</button>
-      <button type="button" class="button button-small" data-action="overview-zoom" data-expanded="true" aria-pressed="${expanded}">展开</button></div></div></div>
-    <div class="overview-viewport" aria-label="全片时间轴" role="region" tabindex="0"><div class="overview-board" style="--overview-width:${width};--overview-grid:${100 / divisions}%">
-      ${overviewTrack('时间', ruler, 'ruler')}${overviewTrack('场次', sceneBands, 'scenes')}${overviewTrack('分镜', clips, 'clips')}${overviewTrack('参考图', references, 'references')}
+    <div class="overview-controls"><select id="overview-shot-jump" aria-label="按镜号定位">${jumpOptions}</select><div class="overview-zoom" role="group" aria-label="时间轴缩放">
+      <button type="button" class="button button-small" data-action="overview-zoom-out" aria-label="缩小时间轴" ${zoom === 0 ? 'disabled' : ''}>−</button>
+      <input type="range" id="overview-zoom-range" min="0" max="${lastZoomStep}" value="${zoom}" aria-label="缩放倍率" aria-valuetext="${zoomLabel(zoom)}">
+      <button type="button" class="button button-small" data-action="overview-zoom-in" aria-label="放大时间轴" ${zoom === lastZoomStep ? 'disabled' : ''}>+</button>
+      <output id="overview-zoom-value" for="overview-zoom-range">${zoomLabel(zoom)}</output>
+      <button type="button" class="button button-small" data-action="overview-zoom-fit" aria-pressed="${zoom === 0}">全览</button></div></div></div>
+    <div class="overview-viewport" aria-label="全片时间轴" role="region" tabindex="0"><div class="overview-board" data-duration-ms="${durationMs}" style="--overview-scale:${scale};--overview-grid:${ruler.grid}">
+      ${overviewTrack('时间', ruler.ticks, 'ruler')}${overviewTrack('场次', sceneBands, 'scenes')}${overviewTrack('分镜', clips, 'clips')}${overviewTrack('参考图', references, 'references')}
       ${overviewTrack('视频审查', review, 'reviews')}${overviewAudio(item, timing, total, selectedShotId)}${cast}
     </div></div>${overviewDetail(item, shot ?? timing[0]!.shot)}</main>`;
 }

@@ -1,4 +1,4 @@
-import { overviewView } from './modules/overview.js';
+import { overviewView, zoomOverview } from './modules/overview.js';
 import { audioPanel, Preview, previewView } from './modules/preview.js';
 import { projectUrl, sceneGroups, timedShots } from './modules/project.js';
 import type { Asset, AssetKind, Change, Draft, Entity, Project, ProjectSummary, Scene, Shot, Tab, Take, TakeStatus } from './modules/project.js';
@@ -19,7 +19,8 @@ let project: Project | null = null;
 let tab: Tab = 'draft';
 let selectedShotId: string | null = null;
 let selectedTakeId: string | null = null;
-let overviewExpanded = false;
+let overviewZoom = 0;
+let overviewScroll = 0;
 let busy = false;
 let notificationTimeout = 0;
 
@@ -98,7 +99,8 @@ function setProject(item: Project): void {
       ?? item.draft.shots.find((shot) => shot.takes.length > 0);
     selectedShotId = reviewShot?.id ?? null;
     selectedTakeId = null;
-    overviewExpanded = false;
+    overviewZoom = 0;
+    overviewScroll = 0;
     tab = item.draft.shots.length ? 'overview' : 'draft';
   }
   project = item;
@@ -267,7 +269,9 @@ function inspectorBody(): string {
 function render(): void {
   const position = videoPosition();
   const formerOverview = app.querySelector<HTMLElement>('.overview');
-  const overviewScroll = formerOverview?.querySelector('.overview-viewport')?.scrollLeft ?? 0;
+  if (formerOverview && formerOverview.dataset.project === project?.id) {
+    overviewScroll = formerOverview.querySelector('.overview-viewport')?.scrollLeft ?? 0;
+  }
   const formerWorkspace = app.querySelector<HTMLElement>('.workspace');
   const retainScroll = formerWorkspace?.dataset.view === `${project?.id}/${tab}/${selectedShotId}`;
   const formerMainScroll = formerWorkspace?.querySelector('main')?.scrollTop ?? 0;
@@ -280,9 +284,9 @@ function render(): void {
     return;
   }
   if (tab === 'overview') {
-    app.innerHTML = `${projectBar()}${overviewView(project, activeShot(), overviewExpanded)}`;
+    app.innerHTML = `${projectBar()}${overviewView(project, activeShot(), overviewZoom)}`;
     const viewport = app.querySelector('.overview-viewport');
-    if (viewport && formerOverview?.dataset.project === project.id) viewport.scrollLeft = overviewScroll;
+    if (viewport) viewport.scrollLeft = overviewScroll;
   } else {
     const shot = activeShot();
     const panel = tab === 'draft' ? draftView()
@@ -478,11 +482,9 @@ document.addEventListener('click', (event) => {
         if (tab === 'overview') app.querySelector<HTMLElement>('.overview-clip[aria-current=true]')?.focus({ preventScroll: true });
       }
       break;
-    case 'overview-zoom':
-      overviewExpanded = button.dataset.expanded === 'true';
-      render();
-      app.querySelector<HTMLElement>('[data-action=overview-zoom][aria-pressed=true]')?.focus({ preventScroll: true });
-      break;
+    case 'overview-zoom-in': overviewZoom = zoomOverview(app, overviewZoom, overviewZoom + 1); break;
+    case 'overview-zoom-out': overviewZoom = zoomOverview(app, overviewZoom, overviewZoom - 1); break;
+    case 'overview-zoom-fit': overviewZoom = zoomOverview(app, overviewZoom, 0); break;
     case 'overview-edit':
     case 'overview-review':
       if (id) {
@@ -526,8 +528,16 @@ document.addEventListener('submit', (event) => {
 });
 
 document.addEventListener('input', (event) => {
-  if (event.target instanceof HTMLInputElement && event.target.id === 'preview-seek') preview.seek(event.target.valueAsNumber);
+  if (!(event.target instanceof HTMLInputElement)) return;
+  if (event.target.id === 'preview-seek') preview.seek(event.target.valueAsNumber);
+  if (event.target.id === 'overview-zoom-range' && !busy) overviewZoom = zoomOverview(app, overviewZoom, event.target.valueAsNumber);
 });
+
+app.addEventListener('wheel', (event) => {
+  if (busy || !event.ctrlKey || !event.deltaY || !(event.target instanceof Element) || !event.target.closest('.overview-viewport')) return;
+  event.preventDefault();
+  overviewZoom = zoomOverview(app, overviewZoom, overviewZoom + (event.deltaY < 0 ? 1 : -1), event.clientX);
+}, { passive: false });
 
 app.addEventListener('change', (event) => {
   if (busy || !(event.target instanceof HTMLSelectElement) || event.target.id !== 'overview-shot-jump') return;

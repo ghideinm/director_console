@@ -86,6 +86,83 @@ async function prepareProject(page, base) {
   return url;
 }
 
+async function overviewZoom(page, anchor = 0.5) {
+  return page.evaluate(`(() => {
+    const viewport = document.querySelector('.overview-viewport');
+    const track = viewport.querySelector('.overview-track').getBoundingClientRect();
+    const labelWidth = viewport.querySelector('.overview-label').getBoundingClientRect().width;
+    const point = viewport.getBoundingClientRect().left + viewport.clientLeft + labelWidth
+      + (viewport.clientWidth - labelWidth) * ${anchor};
+    return {
+      level: document.querySelector('#overview-zoom-range').valueAsNumber,
+      label: document.querySelector('#overview-zoom-value').textContent.trim(),
+      overflow: viewport.scrollWidth - viewport.clientWidth,
+      scroll: viewport.scrollLeft,
+      anchor: (point - track.left) / track.width,
+      point,
+    };
+  })()`);
+}
+
+async function verifyOverviewZoom(page) {
+  const initial = await overviewZoom(page);
+  assert.equal(initial.level, 0);
+  assert.equal(initial.label, '100%');
+  assert(initial.overflow <= 1, '全览的时间轴应能完整显示');
+
+  await page.click('[data-action="overview-zoom-in"]');
+  const firstStep = await overviewZoom(page);
+  assert.equal(firstStep.level, 1);
+  assert.equal(firstStep.label, '125%');
+  assert(firstStep.overflow > initial.overflow, '放大应扩展时间轴');
+  await page.click('[data-action="overview-zoom-out"]');
+  assert.equal((await overviewZoom(page)).level, 0);
+
+  await page.evaluate(`(() => {
+    const slider = document.querySelector('#overview-zoom-range');
+    slider.valueAsNumber = 5;
+    slider.dispatchEvent(new Event('input', { bubbles: true }));
+    const viewport = document.querySelector('.overview-viewport');
+    viewport.scrollLeft = (viewport.scrollWidth - viewport.clientWidth) * 0.6;
+  })()`);
+  const center = await overviewZoom(page);
+  assert.equal(center.label, '320%');
+  assert(center.scroll > 0 && center.scroll < center.overflow, '从时间轴中段检查缩放锚点');
+  await page.click('[data-action="overview-zoom-in"]');
+  const zoomed = await overviewZoom(page);
+  assert.equal(zoomed.label, '400%');
+  assert(Math.abs(zoomed.anchor - center.anchor) < 0.005, '放大后应保留可视时间中心');
+  await page.click('[data-action="overview-zoom-out"]');
+  const restored = await overviewZoom(page);
+  assert.equal(restored.label, '320%');
+  assert(Math.abs(restored.anchor - center.anchor) < 0.005, '缩小后应保留可视时间中心');
+
+  const pointer = await overviewZoom(page, 0.35);
+  await page.evaluate(`document.querySelector('.overview-viewport').dispatchEvent(new WheelEvent('wheel', {
+    deltaY: -100, ctrlKey: true, clientX: ${pointer.point}, bubbles: true, cancelable: true,
+  }))`);
+  const wheeled = await overviewZoom(page, 0.35);
+  assert.equal(wheeled.label, '400%');
+  assert(Math.abs(wheeled.anchor - pointer.anchor) < 0.005, '滚轮缩放应保留指针对应时间');
+
+  await page.evaluate(`(() => {
+    document.querySelector('.overview-viewport').scrollLeft = 0;
+    const select = document.querySelector('#overview-shot-jump');
+    select.value = 'S02';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await page.until(`document.querySelector('.overview-clip[data-id="S02"][aria-current="true"]')
+    && document.querySelector('.overview-viewport').scrollLeft > 0`, '缩放后定位第二镜');
+  assert.equal((await overviewZoom(page)).label, '400%');
+
+  await page.click('[data-action="overview-zoom-fit"]');
+  const fitted = await overviewZoom(page);
+  assert.equal(fitted.label, '100%');
+  assert.equal(fitted.scroll, 0);
+  assert(fitted.overflow <= 1, '恢复全览后应完整显示时间轴');
+  await page.click('.overview-clip[data-id="S01"]');
+}
+
 async function verifyPreview(page, media) {
   await page.click('[data-action="tab"][data-tab="preview"]');
   await page.until(`document.querySelector('#preview-shot')?.textContent === 'S01'`, '预演首镜');
@@ -199,6 +276,7 @@ async function run() {
     page = new BrowserPage(tab.webSocketDebuggerUrl, signal);
     await page.connect();
     const project = await prepareProject(page, base);
+    await verifyOverviewZoom(page);
     await verifyPreview(page, media);
     await verifyReview(page, media);
     await verifyExport(page, directory, media, env);

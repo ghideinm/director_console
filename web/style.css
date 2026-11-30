@@ -92,6 +92,9 @@ small { font-size: 12px; }
 .overview-controls, .overview-zoom { display: flex; align-items: center; gap: 6px; }
 .overview-controls { flex-wrap: wrap; gap: 9px; }
 .overview-controls select { width: auto; max-width: min(230px, 100%); }
+.overview-zoom input[type=range] { width: clamp(68px, 9vw, 116px); padding: 0; accent-color: var(--accent); }
+.overview-zoom output { min-width: 5ch; color: var(--secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+.overview-zoom [data-action=overview-zoom-in], .overview-zoom [data-action=overview-zoom-out] { min-width: 28px; }
 .overview-viewport {
   --overview-label-width: clamp(66px, 9vw, 114px);
   overflow-x: auto;
@@ -101,7 +104,7 @@ small { font-size: 12px; }
   scroll-padding-inline-start: var(--overview-label-width);
   scrollbar-width: thin;
 }
-.overview-board { width: max(100%, var(--overview-width)); }
+.overview-board { width: calc(var(--overview-label-width) + (100% - var(--overview-label-width)) * var(--overview-scale, 1)); }
 .overview-row { display: grid; grid-template-columns: var(--overview-label-width) minmax(0, 1fr); min-height: 32px; }
 .overview-row + .overview-row { border-top: 1px solid var(--line-soft); }
 .overview-label {

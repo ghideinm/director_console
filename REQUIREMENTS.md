@@ -7,7 +7,7 @@
 | R3 导入视频逐镜审查和交剪 | [网页审查](web/modules/review.ts)、[项目](src/project.rs)的视频版本和时间点批注、[素材导出](src/media.rs)。[本地服务](src/server.rs)提供分段读取以跳播视频和下载 ZIP。 | 给一镜导入两版，对 v01 在具体时间批注并标为返工，通过并选用 v02。重开检查两版状态，点击批注跳转，ZIP 包含所选版本及镜序清单。 |
 | R4 控制台与 Agent 共用项目 | [CLI](src/main.rs)输出单镜制作包并可导入、更新。[本地服务](src/server.rs)通过同一项目层处理网页操作，项目目录含 SQLite 数据库和媒体。 | 网页编辑后用 CLI 读取该镜，用 CLI 导入一版视频再到网页审查。基于过期修订写入会失败，[项目测试](src/project/tests.rs)验证状态完整保留。 |
 | R5 Rust 风格和提交规范 | [npm 脚本](package.json)、[依赖锁](package-lock.json)、[Rust 提交检查](.husky/pre-commit)、[提交信息检查](.husky/commit-msg)和 [Conventional Commits 配置](commitlint.config.mjs)。 | 运行 `npm run check`。通过 Git 提交分别验证自由格式消息被拒绝、`feat: ...` 可提交。 |
-| R6 像原分镜 HTML 一样总览全片和跳转逐镜检查 | [总览界面](web/modules/overview.ts)与[多轨时间轴布局](web/style.css)使用项目数据、计划帧数、音轨起点及实际音频时长。 | 打开包含多镜的临时项目，核对总时长、分镜图、出场人物及两条重叠声音。展开后按镜号定位，在总览播放最新版本，再从视频审查轨进入同一版本。 |
+| R6 像原分镜 HTML 一样总览全片、缩放时间轴和逐镜检查 | [总览界面](web/modules/overview.ts)与[多轨时间轴布局](web/style.css)使用项目数据、计划帧数、音轨起点及实际音频时长。 | 核对总时长、参考图、出场人物和交叠声音。用按钮、滑块和 `Ctrl` 滚轮缩放，确认时间位置稳定，按镜号定位，再从视频审查轨打开对应版本。「全览」恢复整片宽度。 |
 | R7 用独立的临时项目端到端验收并自动清理 | [端到端测试](tests/e2e.mjs)驱动实际浏览器，[测试运行器](tests/browser.mjs)管理本机临时服务与浏览器。 | 运行 `npm run test:e2e`，确认导入、播放、审查和导出通过。运行结束后，测试目录被移除，默认项目库不受影响。 |
 | R8 按总览、预演和审查拆分前端 | [入口](web/app.ts)负责项目状态与页面切换，从 R2、R3、R6 的前端模块调用对应功能。[本地服务](src/server.rs)提供编译后的模块。 | TypeScript 构建成功，端到端测试覆盖三个页面之间的切换和现有工作流程。 |
 
