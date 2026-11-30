@@ -4,7 +4,7 @@ import { audioPanel } from './preview.js';
 import { assetById, mediaUrl, referenceImage, referenceImages, reviewedTake } from './project.js';
 import type { Project, Scene, Shot, Entity } from './project.js';
 import { referencesPanel } from './references.js';
-import { reviewPanel, reviewVersionInfo, videoPlayer } from './review.js';
+import { reviewFrameStatus, reviewPanel, reviewVersionInfo, videoPlayer } from './review.js';
 import { escapeHtml, takeCode } from './view.js';
 
 export type TimelineKind = 'add' | 'locations' | 'scenes' | 'characters' | 'shots' | 'references' | 'reviews' | 'sounds'
@@ -156,7 +156,7 @@ function content(project: Project, target: TimelineTarget, active: Shot | undefi
       if (!shot) return '<p class="empty-text">先添加分镜。</p>';
       const take = reviewedTake(shot, entryId);
       const asset = take && assetById(project, take.asset_id);
-      return `${reviewVersionInfo(shot, take)}${take && asset ? `<div class="stage timeline-media">${videoPlayer(project, shot, take, asset, referenceImage(project, shot), 'timeline-review-video')}</div>` : ''}
+      return `${reviewVersionInfo(shot, take)}${take && asset ? `<div class="stage timeline-media">${videoPlayer(project, shot, take, asset, referenceImage(project, shot), 'timeline-review-video')}</div>${reviewFrameStatus}` : ''}
         <div class="actions"><button type="button" class="button" data-action="upload" data-kind="video">导入视频版本</button>
         <button type="button" class="button" data-action="timeline-full-review">打开完整审查${take ? ` · ${takeCode(take)}` : ''}</button></div>${reviewPanel(project, shot, take)}`;
     }

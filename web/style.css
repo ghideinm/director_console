@@ -382,6 +382,8 @@ small { font-size: 12px; }
 }
 .stage :is(img, video) { display: block; width: 100%; height: 100%; object-fit: contain; max-width: 100%; position: absolute; inset: 0; }
 .stage video[data-source-hidden] { visibility: hidden; }
+.stage video:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+.review-frame-status { margin-top: 6px; }
 .review-region-surface { position: absolute; pointer-events: none; z-index: 2; }
 .review-region-surface[data-drawing] { pointer-events: auto; cursor: crosshair; touch-action: none; user-select: none; }
 .review-region-box {

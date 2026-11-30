@@ -1,13 +1,16 @@
 import { assetById, latestTake, mediaUrl, referenceImage, selectedTake, takeDurationMs } from './project.js';
 import type { Asset, Change, Project, ReviewRegion, Shot, Take } from './project.js';
+import { bindReviewFrames } from './review-frames.js';
 import { bindReviewRegion, readReviewMark, showReviewRegion } from './review-region.js';
 import { escapeHtml, noShots, stagePlaceholder, statusClass, statuses, takeCode, timecode, videoTiming } from './view.js';
 
+export const reviewFrameStatus = '<p class="meta review-frame-status" data-review-frame-status>点击画面后用 ← / → 逐帧</p>';
+
 export function videoPlayer(item: Project, shot: Shot, take: Take, asset: Asset, art?: Asset, id = 'review-video'): string {
   const range = take.source_range;
-  const behavior = range ? `preload="auto" data-range-start-ms="${range.start_ms}" data-range-end-ms="${range.end_ms}" data-source-hidden`
+  const behavior = range ? `preload="auto" data-range-start-ms="${range.start_ms}" data-range-end-ms="${range.end_ms}" data-range-from-frame="${range.from_frame}" data-range-to-frame="${range.to_frame}" data-source-hidden`
     : 'controls preload="metadata"';
-  const video = `<video id="${escapeHtml(id)}" ${behavior} playsinline data-asset="${escapeHtml(asset.id)}" data-take-id="${escapeHtml(take.id)}" src="${escapeHtml(mediaUrl(item, asset.id))}" ${art ? `poster="${escapeHtml(mediaUrl(item, art.id))}"` : ''} aria-label="${escapeHtml(shot.title)} ${takeCode(take)}"></video>
+  const video = `<video id="${escapeHtml(id)}" ${behavior} tabindex="0" playsinline data-asset="${escapeHtml(asset.id)}" data-take-id="${escapeHtml(take.id)}" src="${escapeHtml(mediaUrl(item, asset.id))}" ${art ? `poster="${escapeHtml(mediaUrl(item, art.id))}"` : ''} aria-label="${escapeHtml(shot.title)} ${takeCode(take)}"></video>
     <div class="review-region-surface" data-review-surface aria-hidden="true" hidden><div class="review-region-box" data-review-box hidden></div></div>`;
   if (!range) return video;
   const duration = range.end_ms - range.start_ms;
@@ -43,6 +46,7 @@ export function reviewView(item: Project, shot: Shot | undefined, take: Take | u
     <div class="stage">${take && asset
       ? videoPlayer(item, shot, take, asset, art)
       : stagePlaceholder('等待分镜视频', '导入这一镜的 MP4 或 WebM 开始审查')}</div>
+    ${take && asset ? reviewFrameStatus : ''}
     ${asset && timing ? `<div class="review-media"><p class="media-filename">${escapeHtml(asset.name)}</p><p class="meta">${timing.text}${timing.difference ? ` · <strong class="edit-checklist-issue">${timing.difference}</strong>` : ''}</p></div>` : ''}`;
 }
 
@@ -215,7 +219,12 @@ export function restoreVideo(position: ReturnType<typeof videoPosition>, notify:
     });
   }
   const form = document.querySelector<HTMLFormElement>('form[data-form="comment"]');
-  if (active && form) return bindReviewRegion(active, form, () => reviewOffsetMs(active));
+  const status = document.querySelector<HTMLElement>('[data-review-frame-status]');
+  if (active && form) {
+    const releaseRegion = bindReviewRegion(active, form, () => reviewOffsetMs(active));
+    const releaseFrames = status && bindReviewFrames(active, status);
+    return () => { releaseRegion(); releaseFrames?.(); };
+  }
 }
 
 export function seekVideo(milliseconds: number, region?: ReviewRegion): void {

@@ -14,6 +14,7 @@ const binary = join(target, 'debug', 'director-console');
 const title = '浏览器验收项目';
 const note = '请核对这一帧的构图。';
 const regionNote = '画框内的道具需要向左调整。';
+const frameColors = Array.from({ length: 60 }, (_, index) => [0, 1, 2].map((channel) => 20 + 65 * ((index >> (channel * 2)) & 3)));
 const signals = new AbortController();
 const signal = signals.signal;
 
@@ -90,6 +91,7 @@ async function generateMedia(directory, env) {
     secondVideo: join(directory, 'S01-v02.mp4'),
     roundedVideo: join(directory, 'S03-v01.mp4'),
     sharedVideo: join(directory, 'shared-30fps.mp4'),
+    frameVideo: join(directory, 'frames-vfr.mp4'),
   };
   const generate = (...args) => exec('ffmpeg', ['-v', 'error', '-nostdin', ...args], {
     env, signal, timeout: 12_000,
@@ -108,6 +110,16 @@ async function generateMedia(directory, env) {
     '-f', 'lavfi', '-i', 'color=c=green:s=160x90:r=30:d=2',
     '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0[v]', '-map', '[v]', '-r', '30',
     '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads', '1', '-movflags', '+faststart', paths.sharedVideo);
+  const rawFrames = join(directory, 'frames.rgb');
+  const frameBytes = 96 * 54 * 3;
+  const video = Buffer.alloc(frameBytes * frameColors.length);
+  for (const [index, color] of frameColors.entries()) {
+    video.fill(Buffer.from(color), index * frameBytes, (index + 1) * frameBytes);
+  }
+  await writeFile(rawFrames, video);
+  await generate('-f', 'rawvideo', '-pixel_format', 'rgb24', '-video_size', '96x54', '-framerate', '30', '-i', rawFrames,
+    '-vf', 'setpts=N+floor(N/3)', '-fps_mode', 'vfr', '-video_track_timescale', '30000', '-g', '1', '-bf', '0',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads', '1', '-movflags', '+faststart', paths.frameVideo);
   return paths;
 }
 
@@ -724,6 +736,136 @@ async function verifyReview(page, project, media, alternateReference) {
   await assertReviewRegion(page, region);
 }
 
+async function focusReviewVideo(page, selector, byClick = false) {
+  const video = `document.querySelector(${JSON.stringify(selector)})`;
+  if (byClick) {
+    const point = await page.evaluate(`(() => {
+      const video = ${video};
+      video.scrollIntoView({ block: 'nearest' });
+      const { left, top, width, height } = video.getBoundingClientRect();
+      return { x: Math.round(left + width / 2), y: Math.round(top + height / 2) };
+    })()`);
+    const click = { ...point, button: 'left', clickCount: 1 };
+    await page.send('Input.dispatchMouseEvent', { ...click, type: 'mousePressed' });
+    await page.send('Input.dispatchMouseEvent', { ...click, type: 'mouseReleased' });
+  } else await page.evaluate(`${video}.focus()`);
+  const focused = await page.evaluate(`document.activeElement === ${video} && ${video}.tabIndex === 0`);
+  assert.equal(focused, true, '审查视频能通过键盘获得焦点');
+}
+
+async function pressFrameArrow(page, direction) {
+  const key = direction < 0 ? 'ArrowLeft' : 'ArrowRight';
+  const windowsVirtualKeyCode = direction < 0 ? 37 : 39;
+  await page.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code: key, windowsVirtualKeyCode });
+  await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key, windowsVirtualKeyCode });
+}
+
+async function waitFrameStatus(page, index, total, scope = '.main-panel') {
+  const label = `第 ${index} / ${total} 帧`;
+  const status = `document.querySelector(${JSON.stringify(`${scope} [data-review-frame-status]`)})?.textContent`;
+  try {
+    await page.until(`(${status})?.includes(${JSON.stringify(label)})`, `逐帧审查显示 ${label}`);
+  } catch (error) {
+    const state = await page.evaluate(`(() => {
+      const video = document.querySelector(${JSON.stringify(`${scope} video`)});
+      return { status: ${status}, time: video?.currentTime, seeking: video?.seeking,
+        visibility: document.visibilityState, focus: document.activeElement?.id };
+    })()`);
+    throw new Error(`等待 ${label} 失败，实际 ${JSON.stringify(state)}`, { cause: error });
+  }
+}
+
+async function verifyReviewFrameSteps(page, base, media) {
+  await page.send('Page.bringToFront');
+  const project = await createProject(page, base, '.app-header [data-action="new-project"]', '可变帧率逐帧审查');
+  const created = await json(project);
+  assert.equal(created.fps, 24);
+  await json(`${project}/changes`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expected_revision: created.revision,
+      change: { type: 'set_draft', draft: { ...draft, shots: draft.shots.slice(0, 1) } } }) });
+  await page.send('Page.reload');
+  await page.until(`document.querySelector('.overview-clip[data-id="S01"]')`, '逐帧项目已加载');
+  await page.click('[data-action="tab"][data-tab="review"]');
+  await page.upload('video', media.frameVideo);
+  const video = `document.querySelector('#review-video')`;
+  await page.until(`${video}?.readyState >= 2`, '解码可变帧率素材');
+  const { assets: [asset] } = await json(project);
+  const { times_us: times } = await json(`${project}/media/${asset.id}/frames`);
+  assert.equal(times.length, frameColors.length);
+  for (const [index, time] of times.entries()) {
+    const expected = (index + Math.floor(index / 3)) / 30 * 1_000_000;
+    assert(Math.abs(time - expected) <= 1, `帧 ${index} 保留源素材自己的 PTS`);
+  }
+  const show = async (index) => {
+    await waitFrameStatus(page, index + 1, times.length);
+    const decoded = await page.until(`(() => {
+      const video = ${video};
+      if (!video.paused || video.seeking || video.readyState < 2) return false;
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 1;
+      const context = canvas.getContext('2d');
+      context.drawImage(video, 0, 0, 1, 1);
+      return { time: video.currentTime, color: [...context.getImageData(0, 0, 1, 1).data].slice(0, 3) };
+    })()`, '浏览器解码出暂停的目标帧');
+    assert(Math.abs(decoded.time * 1_000_000 - times[index]) <= 2_000, `实际时间落在源帧 ${index} 的起点附近`);
+    assert(decoded.color.every((value, channel) => Math.abs(value - frameColors[index][channel]) < 16),
+      `实际帧颜色 ${decoded.color} 对应源帧 ${index} 的 ${frameColors[index]}`);
+  };
+  await focusReviewVideo(page, '#review-video');
+  await pressFrameArrow(page, -1);
+  await show(0);
+  for (const index of [1, 2, 3, 4, 5]) {
+    await pressFrameArrow(page, 1);
+    await show(index);
+  }
+  for (const index of [4, 3, 2]) {
+    await pressFrameArrow(page, -1);
+    await show(index);
+  }
+  const commentTime = Math.ceil(times[2] / 1000);
+  await page.evaluate(`(() => {
+    const form = document.querySelector('form[data-form="comment"]');
+    form.elements.text.value = '从可变帧率画面逐帧定位的意见。';
+    form.requestSubmit();
+  })()`);
+  const comment = `.note-time[data-ms="${commentTime}"]`;
+  await page.until(`document.querySelector(${JSON.stringify(comment)})`, '逐帧定位后的时间点可保存批注');
+  await focusReviewVideo(page, '#review-video');
+  await pressFrameArrow(page, 1);
+  await show(3);
+  await page.click(comment);
+  await show(2);
+  for (const direction of [1, 1, 1]) await pressFrameArrow(page, direction);
+  await show(5);
+  for (const direction of [-1, -1, -1]) await pressFrameArrow(page, direction);
+  await show(2);
+
+  await page.evaluate(`${video}.currentTime = ${Math.ceil(times.at(-1) / 1000) / 1000}`);
+  await show(times.length - 1);
+  await pressFrameArrow(page, 1);
+  await show(times.length - 1);
+  await pressFrameArrow(page, -1);
+  await show(times.length - 2);
+
+  await page.evaluate(`(() => { const video = ${video}; video.currentTime = 0.134; video.playbackRate = 0.25; })()`);
+  await page.until(`!${video}.seeking`, '回到可继续播放的位置');
+  await page.evaluate(`${video}.play()`);
+  await page.until(`!${video}.paused`, '素材确实正在播放');
+  await pressFrameArrow(page, 1);
+  await page.until(`${video}.paused && !${video}.seeking`, '播放中按箭头会暂停并定位');
+
+  const textarea = `document.querySelector('form[data-form="comment"] textarea')`;
+  const pausedTime = await page.evaluate(`(() => {
+    const input = ${textarea};
+    input.value = '构图细节';
+    input.focus();
+    input.setSelectionRange(2, 2);
+    return ${video}.currentTime;
+  })()`);
+  await pressFrameArrow(page, -1);
+  assert.deepEqual(await page.evaluate(`[${textarea}.selectionStart, ${video}.currentTime]`), [1, pausedTime], '输入意见时箭头只移动光标');
+}
+
 async function readExport(downloads, env) {
   const filename = await retry(async () => (await readdir(downloads)).find((entry) => entry === 'director-edit.zip'), '下载剪辑 ZIP', signal);
   const archive = join(downloads, filename);
@@ -1189,6 +1331,22 @@ async function verifySharedBatchReview(page, base, directory, media, env) {
   assert.equal(await page.evaluate(`document.querySelector('[data-range-seek]').max`), '699');
   assert.match(await page.evaluate(`document.querySelector('.review-version-info').textContent`), /源帧 13–33/);
   assert.match(await page.evaluate(`document.querySelector('.review-media').textContent`), /计划 00:01\.500 · 实际 00:00\.700/);
+  await focusReviewVideo(page, '#review-video');
+  await pressFrameArrow(page, -1);
+  await waitFrameStatus(page, 1, 21);
+  await position(0.434, '逐帧后退停在片段首帧');
+  await pressFrameArrow(page, 1);
+  await waitFrameStatus(page, 2, 21);
+  await position(0.467, '逐帧使用原片真实的 30 fps 帧时间');
+  await seekWithin(666);
+  await position(1.1, '定位片段内最后一帧');
+  await waitFrameStatus(page, 21, 21);
+  await pressFrameArrow(page, 1);
+  await waitFrameStatus(page, 21, 21);
+  await position(1.1, '逐帧前进停在片段末帧');
+  await pressFrameArrow(page, -1);
+  await waitFrameStatus(page, 20, 21);
+  await position(1.067, '末帧可后退到原片上一帧');
   await seek(0.1);
   await position(0.434, '原生播放器无法跳到该段之前');
   await seekWithin(566);
@@ -1226,6 +1384,10 @@ async function verifySharedBatchReview(page, base, directory, media, env) {
   await position(2.1, '总览快览从选用片段入点开始', quickVideo);
   await page.click('.overview-review-button[data-id="S02"]');
   await position(2.1, '时间轴审查保留同一片段入点', panelVideo);
+  await focusReviewVideo(page, panelVideo, true);
+  await pressFrameArrow(page, 1);
+  await waitFrameStatus(page, 2, 30, '.timeline-panel');
+  await position(2.134, '时间轴审查可独立逐帧', panelVideo);
   await seekWithin(350, '.timeline-panel [data-range-seek]');
   await position(2.45, '时间轴审查按片段内时间定位原片', panelVideo);
   await position(2.1, '时间轴详情定位独立于背后的快览', quickVideo);
@@ -2129,6 +2291,7 @@ async function run() {
       downloadBrowser.close();
     }
     await verifySharedBatchReview(page, base, directory, media, env);
+    await verifyReviewFrameSteps(page, base, media);
     assert.deepEqual(page.exceptions, [], '浏览器运行异常');
   } finally {
     try {
@@ -2153,7 +2316,7 @@ for (const [name, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
 try {
   await run();
   signal.throwIfAborted();
-  console.log('项目创建、一键草稿及重试、空总览规划、时间轴及自定义轨、主参考图、并发保存、离开编辑保护、生成批次及共用原片、有声预演及音轨加载、画面框选及视频审查、剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
+  console.log('项目创建、一键草稿及重试、空总览规划、时间轴及自定义轨、主参考图、并发保存、离开编辑保护、生成批次及共用原片、有声预演及音轨加载、逐帧及画面批注、剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
 } catch (error) {
   console.error(signal.aborted ? signal.reason.message : error);
   process.exitCode ||= 1;

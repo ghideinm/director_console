@@ -286,14 +286,12 @@ fn boundary_ms(seconds: f64) -> u64 {
     (seconds * 1000.0 - 0.000_001).ceil() as u64
 }
 
-fn read_source_frames(
+fn read_presentation_frames(
     reader: impl BufRead,
-    boundaries: &mut BTreeMap<u32, Option<u64>>,
-    end_frame: u32,
+    mut visit: impl FnMut(u32, f64, Option<f64>) -> Result<bool, StoreError>,
 ) -> Result<bool, StoreError> {
-    let mut index = 0;
+    let mut index = 0_u32;
     let mut last_timestamp = None;
-    let mut last_end = None;
     for line in reader.lines() {
         let line = line.context("无法读取原片帧信息")?;
         let Some(frame) = line.strip_prefix("frame|") else {
@@ -313,34 +311,48 @@ fn read_source_frames(
         let timestamp = timestamp
             .filter(|&time| last_timestamp.is_none_or(|previous| time > previous))
             .ok_or_else(|| StoreError::Invalid(format!("原片第 {index} 帧缺少可用的顺序时间戳")))?;
+        if visit(index, timestamp, duration)? {
+            return Ok(true);
+        }
+        last_timestamp = Some(timestamp);
+        index = index
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Invalid("视频帧数超出可读取范围".into()))?;
+    }
+    Ok(false)
+}
+
+fn read_source_frames(
+    reader: impl BufRead,
+    boundaries: &mut BTreeMap<u32, Option<u64>>,
+    end_frame: u32,
+) -> Result<bool, StoreError> {
+    let mut next = 0;
+    let mut last_end = None;
+    let stopped = read_presentation_frames(reader, |index, timestamp, duration| {
         if let Some(point) = boundaries.get_mut(&index) {
             *point = Some(boundary_ms(timestamp));
         }
         if index == end_frame {
             return Ok(true);
         }
-        last_timestamp = Some(timestamp);
+        next = index + 1;
         last_end = duration.map(|duration| timestamp + duration);
-        index += 1;
-    }
-    if index == end_frame
+        Ok(false)
+    })?;
+    if !stopped
+        && next == end_frame
         && let Some(last_end) = last_end
     {
-        boundaries.insert(index, Some(boundary_ms(last_end)));
+        boundaries.insert(next, Some(boundary_ms(last_end)));
     }
-    Ok(false)
+    Ok(stopped)
 }
 
-fn source_ranges(path: &Path, batch: &GenerationBatch) -> Result<Vec<SourceRange>, StoreError> {
-    let mut boundaries: BTreeMap<_, _> = batch
-        .segments
-        .iter()
-        .flat_map(|segment| [(segment.from_frame, None), (segment.to_frame, None)])
-        .collect();
-    let end_frame = *boundaries
-        .last_key_value()
-        .context("共用原片批次没有镜头")?
-        .0;
+fn probe_presentation_frames(
+    path: &Path,
+    read: impl FnOnce(&mut dyn BufRead) -> Result<bool, StoreError>,
+) -> Result<(), StoreError> {
     let errors = tempfile::tempfile().context("无法暂存原片探测日志")?;
     let mut reader = Command::new("ffprobe")
         .args([
@@ -363,7 +375,7 @@ fn source_ranges(path: &Path, batch: &GenerationBatch) -> Result<Vec<SourceRange
         .context("无法启动 ffprobe，请先安装 FFmpeg")?;
     let stdout = reader.stdout.take().expect("ffprobe stdout is piped");
     let mut frames_reader = BufReader::new(stdout);
-    let frames = read_source_frames(&mut frames_reader, &mut boundaries, end_frame);
+    let frames = read(&mut frames_reader);
     // Both normal early completion and parse errors can leave ffprobe decoding more frames.
     if !matches!(frames, Ok(false)) {
         let _ = reader.kill();
@@ -373,8 +385,24 @@ fn source_ranges(path: &Path, batch: &GenerationBatch) -> Result<Vec<SourceRange
     if (!frames? && !status.success())
         || errors.metadata().context("无法读取原片探测日志")?.len() > 0
     {
-        return Err(StoreError::Invalid("原片无法完整解码到指定区间".into()));
+        return Err(StoreError::Invalid("视频无法完整解码到所需画面".into()));
     }
+    Ok(())
+}
+
+fn source_ranges(path: &Path, batch: &GenerationBatch) -> Result<Vec<SourceRange>, StoreError> {
+    let mut boundaries: BTreeMap<_, _> = batch
+        .segments
+        .iter()
+        .flat_map(|segment| [(segment.from_frame, None), (segment.to_frame, None)])
+        .collect();
+    let end_frame = *boundaries
+        .last_key_value()
+        .context("共用原片批次没有镜头")?
+        .0;
+    probe_presentation_frames(path, |reader| {
+        read_source_frames(reader, &mut boundaries, end_frame)
+    })?;
     batch
         .segments
         .iter()
@@ -396,6 +424,37 @@ fn source_ranges(path: &Path, batch: &GenerationBatch) -> Result<Vec<SourceRange
             })
         })
         .collect()
+}
+
+fn read_frame_times(reader: impl BufRead, times: &mut Vec<i64>) -> Result<bool, StoreError> {
+    // Keep pre-roll ordinals while ensuring the browser receives exact JSON integers.
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    read_presentation_frames(reader, |index, timestamp, _| {
+        let micros = (timestamp * 1_000_000.0).round();
+        if micros.abs() > MAX_SAFE_INTEGER {
+            return Err(StoreError::Invalid(format!(
+                "视频第 {index} 帧的时间戳超出可定位范围"
+            )));
+        }
+        let micros = micros as i64;
+        if times.last().is_some_and(|&previous| micros <= previous) {
+            return Err(StoreError::Invalid(format!(
+                "视频第 {index} 帧的时间戳无法与前一帧区分"
+            )));
+        }
+        times.push(micros);
+        Ok(false)
+    })
+}
+
+pub fn video_frame_times(path: &Path) -> Result<Vec<i64>, StoreError> {
+    probe(path, AssetKind::Video)?;
+    let mut times = Vec::new();
+    probe_presentation_frames(path, |reader| read_frame_times(reader, &mut times))?;
+    if times.is_empty() {
+        return Err(StoreError::Invalid("视频中没有可定位的画面".into()));
+    }
+    Ok(times)
 }
 
 pub fn apply(
@@ -607,7 +666,7 @@ pub fn export_selected(
 
 #[cfg(test)]
 mod tests {
-    use super::read_source_frames;
+    use super::{read_frame_times, read_source_frames};
     use std::collections::BTreeMap;
 
     #[test]
@@ -622,5 +681,29 @@ mod tests {
             boundaries,
             BTreeMap::from([(0, Some(1000)), (1, Some(1042)), (2, Some(1084))])
         );
+    }
+
+    #[test]
+    fn frame_index_keeps_pre_roll_and_variable_presentation_times() {
+        let frames = concat!(
+            "frame|best_effort_timestamp_time=-0.025001|duration_time=0.040000\n",
+            "frame|best_effort_timestamp_time=0.000000|duration_time=0.040000\n",
+            "frame|best_effort_timestamp_time=0.050001|duration_time=0.040000\n",
+            "frame|best_effort_timestamp_time=1.083333|duration_time=0.040000\n",
+        );
+        let mut times = Vec::new();
+        assert!(!read_frame_times(frames.as_bytes(), &mut times).unwrap());
+        assert_eq!(times, [-25_001, 0, 50_001, 1_083_333]);
+    }
+
+    #[test]
+    fn frame_index_rejects_missing_or_unordered_presentation_times() {
+        for timestamp in ["N/A", "0.000000", "-0.016000"] {
+            let frames = format!(
+                "frame|best_effort_timestamp_time=0.000000\nframe|best_effort_timestamp_time={timestamp}\n"
+            );
+            let error = read_frame_times(frames.as_bytes(), &mut Vec::new()).unwrap_err();
+            assert!(error.to_string().contains("顺序时间戳"));
+        }
     }
 }

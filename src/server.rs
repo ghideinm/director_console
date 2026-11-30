@@ -10,7 +10,7 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
@@ -123,6 +123,10 @@ pub async fn serve(store: Store, port: u16) -> anyhow::Result<()> {
             post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES as usize + 64 * 1024)),
         )
         .route("/api/projects/{id}/media/{asset_id}", get(get_media))
+        .route(
+            "/api/projects/{id}/media/{asset_id}/frames",
+            get(get_media_frames).layer(middleware::from_fn(no_store)),
+        )
         .route(
             "/api/projects/{id}/export",
             get(export)
@@ -426,18 +430,40 @@ async fn get_media(
     Path((id, asset_id)): Path<(String, String)>,
     request: Request,
 ) -> ApiResult<Response> {
-    let path = blocking(move || {
-        let project = store.load(&id)?;
-        let asset = project
-            .assets
-            .iter()
-            .find(|asset| asset.id == asset_id)
-            .ok_or(StoreError::NotFound)?;
-        Ok(store.project_dir(&id)?.join("media").join(&asset.filename))
-    })
-    .await?;
+    let (path, _) = blocking(move || Ok(media_file(&store, &id, &asset_id)?)).await?;
     let response = ServeFile::new(path).oneshot(request).await?;
     Ok(response.into_response())
+}
+
+fn media_file(store: &Store, id: &str, asset_id: &str) -> Result<(PathBuf, AssetKind), StoreError> {
+    let project = store.load(id)?;
+    let asset = project
+        .assets
+        .iter()
+        .find(|asset| asset.id == asset_id)
+        .ok_or(StoreError::NotFound)?;
+    let path = store.project_dir(id)?.join("media").join(&asset.filename);
+    Ok((path, asset.kind))
+}
+
+#[derive(Serialize)]
+struct VideoFrameTimes {
+    times_us: Vec<i64>,
+}
+
+async fn get_media_frames(
+    State(store): State<Store>,
+    Path((id, asset_id)): Path<(String, String)>,
+) -> ApiResult<Json<VideoFrameTimes>> {
+    blocking(move || {
+        let (path, kind) = media_file(&store, &id, &asset_id)?;
+        if kind != AssetKind::Video {
+            return Err(ApiError::invalid("只有视频素材可以读取逐帧时间"));
+        }
+        let times_us = media::video_frame_times(&path)?;
+        Ok(Json(VideoFrameTimes { times_us }))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
