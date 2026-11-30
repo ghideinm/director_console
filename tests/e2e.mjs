@@ -126,7 +126,7 @@ async function overviewZoom(page, anchor = 0.5) {
   })()`);
 }
 
-async function acceptBrowserConfirmation(page, selector) {
+async function browserConfirmation(page, action, accept = true) {
   let listen;
   const prompt = new Promise((resolve) => {
     listen = ({ data }) => {
@@ -136,11 +136,11 @@ async function acceptBrowserConfirmation(page, selector) {
   });
   page.socket.addEventListener('message', listen);
   try {
-    const clicked = page.click(selector);
-    if (await Promise.race([prompt, clicked.then(() => false)])) {
-      await page.send('Page.handleJavaScriptDialog', { accept: true });
-    }
+    const clicked = typeof action === 'function' ? action() : page.click(action);
+    const prompted = await Promise.race([prompt, clicked.then(() => false)]);
+    if (prompted) await page.send('Page.handleJavaScriptDialog', { accept });
     await clicked;
+    return prompted;
   } finally {
     page.socket.removeEventListener('message', listen);
   }
@@ -148,7 +148,7 @@ async function acceptBrowserConfirmation(page, selector) {
 
 async function closeTimeline(page, discard = false) {
   const selector = '.timeline-panel [data-action="timeline-close"]';
-  if (discard) await acceptBrowserConfirmation(page, selector);
+  if (discard) await browserConfirmation(page, selector);
   else await page.click(selector);
   await page.until(`!document.querySelector('.timeline-panel')`, '关闭时间轴详情');
 }
@@ -626,7 +626,7 @@ async function verifyCustomTrack(page, project, media) {
   await closeTimeline(page);
   const removed = track.entries[2];
   await page.click(`.overview-custom-marker[data-item-id="${removed.id}"]`);
-  await acceptBrowserConfirmation(page, '.timeline-panel [data-action="timeline-entry-delete"]');
+  await browserConfirmation(page, '.timeline-panel [data-action="timeline-entry-delete"]');
   await page.until(`document.querySelectorAll('.overview-custom-marker').length === 3`, '只移除选中的同镜点标记');
   assert.deepEqual((await json(project)).custom_tracks[0].entries, changed.custom_tracks[0].entries.filter(({ id }) => id !== removed.id));
   await closeTimeline(page);
@@ -727,7 +727,7 @@ async function verifyEditConflict(page, project, media) {
   }
   assert.deepEqual(await json(project), sameTarget, '不可重试的提交不覆盖对方的更新');
 
-  await acceptBrowserConfirmation(page, '.edit-conflict [data-action="edit-conflict-reload"]');
+  await browserConfirmation(page, '.edit-conflict [data-action="edit-conflict-reload"]');
   await page.until(`!document.querySelector('.edit-conflict:not([hidden])') && !document.querySelector('#work-status').textContent`, '显式放弃本地草稿并加载最新版');
   await page.click(button);
   const reloaded = await page.evaluate(`(() => {
@@ -775,6 +775,141 @@ async function verifyEditConflict(page, project, media) {
   })));
 }
 
+async function verifyUnsavedNavigation(page, project, media) {
+  const initial = await json(project);
+  const navigate = (tab) => `[data-action="tab"][data-tab="${tab}"]`;
+  const draftShot = 'form[data-form="shot"]';
+  const firstShot = '.shot-item[data-id="S01"]';
+  const secondShot = '.shot-item[data-id="S02"]';
+  const cancel = '.project-actions [data-action="editor-cancel"]:not([hidden])';
+  const edit = (selector, field, text) => page.evaluate(`(() => {
+    const input = document.querySelector(${JSON.stringify(selector)}).elements.namedItem(${JSON.stringify(field)});
+    input.value = ${JSON.stringify(text)};
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  const formState = (selector, field, remember = false) => page.evaluate(`(() => {
+    const form = document.querySelector(${JSON.stringify(selector)});
+    if (${remember}) window.e2eNavigationForm = form;
+    return {
+      unchangedNode: form === window.e2eNavigationForm,
+      id: form.dataset.id ?? form.dataset.batchId,
+      value: form.elements.namedItem(${JSON.stringify(field)}).value,
+      segments: Array.from(form.querySelectorAll('.generation-segment'), (row) => row.dataset.shotId),
+    };
+  })()`);
+
+  await page.click(navigate('draft'));
+  await page.click(firstShot);
+  await edit(draftShot, 'title', '尚未保存的镜头标题');
+  const draft = await formState(draftShot, 'title', true);
+  assert.equal(await browserConfirmation(page, secondShot, false), true, '换镜头前确认未保存的分镜编辑');
+  assert.deepEqual(await formState(draftShot, 'title'), draft, '拒绝离开保留表单节点及输入');
+  assert.equal(await browserConfirmation(page, secondShot), true, '确认后切换到第二镜');
+  assert.equal((await formState(draftShot, 'title')).id, 'S02');
+  assert.equal(await browserConfirmation(page, firstShot), false);
+  assert.equal((await formState(draftShot, 'title')).value, initial.draft.shots[0].title);
+
+  const savedTitle = '已保存的镜头标题';
+  await edit(draftShot, 'title', savedTitle);
+  await page.click(`${draftShot} button[type="submit"]`);
+  const savedDraft = await retry(async () => {
+    const saved = await json(project);
+    return saved.draft.shots[0].title === savedTitle && saved;
+  }, '保存分镜标题', signal);
+  await page.until(`!document.querySelector('#work-status').textContent`, '分镜保存结束');
+  assert.equal(await browserConfirmation(page, navigate('preview')), false, '保存后切换工作区不再确认');
+  await page.click(navigate('draft'));
+  await page.click(firstShot);
+
+  await edit(draftShot, 'title', '要取消的镜头改动');
+  await browserConfirmation(page, cancel);
+  assert.equal((await formState(draftShot, 'title')).value, savedTitle);
+  assert.deepEqual(await json(project), savedDraft);
+  assert.equal(await browserConfirmation(page, navigate('generation')), false, '取消分镜编辑后切换无需确认');
+
+  const batch = await formState(batchForm, 'note', true);
+  await page.click('[data-generation-action="add-shot"]');
+  const expanded = await formState(batchForm, 'note', true);
+  assert.deepEqual(expanded.segments, [...batch.segments, 'S03']);
+  assert.equal(await browserConfirmation(page, navigate('overview'), false), true, '仅点击加入镜头也会记录未保存修改');
+  assert.deepEqual(await formState(batchForm, 'note'), expanded);
+
+  const unsavedNote = '本地尚未保存的备注';
+  await edit(batchForm, 'note', unsavedNote);
+  const newBatch = '[data-action="generation-new"]';
+  assert.equal(await browserConfirmation(page, newBatch, false), true, '切换到新批次前确认');
+  assert.deepEqual(await formState(batchForm, 'note'), { ...expanded, value: unsavedNote });
+  assert.equal(await browserConfirmation(page, newBatch), true);
+  assert.deepEqual(await formState(batchForm, 'note'), { unchangedNode: false, id: '', value: '', segments: [] });
+  assert.equal(await browserConfirmation(page, '[data-action="generation-select"][data-id]'), false);
+  assert.deepEqual(await formState(batchForm, 'note'), { ...batch, unchangedNode: false });
+  assert.deepEqual(await json(project), savedDraft, '放弃未保存的加入镜头和备注后项目数据不变');
+
+  const savedNote = '已保存的批次备注';
+  await edit(batchForm, 'note', savedNote);
+  const savedBatch = await saveGenerationBatch(page, project);
+  assert.equal(savedBatch.note, savedNote);
+  assert.equal(await browserConfirmation(page, navigate('overview')), false, '批次保存后无需确认');
+  await page.click(navigate('generation'));
+  await edit(batchForm, 'note', '要取消的批次备注');
+  await browserConfirmation(page, cancel);
+  assert.equal((await formState(batchForm, 'note')).value, savedNote);
+  assert.equal(await browserConfirmation(page, navigate('overview')), false, '取消批次编辑后无需确认');
+  assert.deepEqual((await json(project)).generation_batches, [savedBatch]);
+
+  await page.click(navigate('preview'));
+  await page.click(firstShot);
+  const cue = `form[data-form="move-audio"][data-id="${initial.audio.find((item) => item.shot_id === 'S01').id}"]`;
+  const beforeSeek = await formState(cue, 'offset');
+  await edit(cue, 'offset', beforeSeek.value === '0' ? '0.25' : '0');
+  const cueDraft = await formState(cue, 'offset', true);
+  const seek = () => page.evaluate(`(() => {
+    const slider = document.querySelector('#preview-seek');
+    slider.valueAsNumber = ${initial.draft.shots[0].duration_frames};
+    slider.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  assert.equal(await browserConfirmation(page, seek, false), true, '预演跨镜定位前确认音频修改');
+  assert.deepEqual(await formState(cue, 'offset'), cueDraft);
+  assert.equal(await page.evaluate(`document.querySelector('#preview-shot').textContent`), 'S01');
+  await edit(cue, 'offset', beforeSeek.value);
+  const unloadAllowed = () => page.evaluate(`window.dispatchEvent(new Event('beforeunload', { cancelable: true }))`);
+  assert.equal(await unloadAllowed(), true, '恢复原值后清除离开提示');
+  assert.equal(await browserConfirmation(page, seek), false);
+  await page.until(`document.querySelector('#preview-shot').textContent === 'S02'`, '恢复原值后可定位另一镜');
+
+  await page.click(navigate('review'));
+  await page.click(firstShot);
+  const reviewForm = 'form[data-form=comment]';
+  await edit(reviewForm, 'text', '尚未保存的审查意见');
+  const opinion = await formState(reviewForm, 'text', true);
+  const otherTake = '.take-button[aria-current=false]';
+  assert.equal(await browserConfirmation(page, otherTake, false), true, '换版本前保护尚未保存的意见');
+  assert.deepEqual(await formState(reviewForm, 'text'), opinion);
+  await page.click(cancel);
+  assert.equal(await browserConfirmation(page, otherTake), false);
+
+  await page.click(navigate('overview'));
+  const track = (await json(project)).custom_tracks[0];
+  await page.click(`.overview-custom[data-track-id="${track.id}"] .overview-custom-label`);
+  await page.click('.timeline-panel [data-action="timeline-custom-entry-add"]');
+  await chooseTimelineImage(page, media.firstImage);
+  const chosenFile = (remember = false) => page.evaluate(`(() => {
+    const form = document.querySelector('[data-form=custom-entry]');
+    const file = form.elements.file.files[0];
+    if (${remember}) window.e2eNavigationFile = file;
+    return { name: file?.name ?? null, same: file === window.e2eNavigationFile };
+  })()`);
+  assert.equal((await chosenFile(true)).name, basename(media.firstImage));
+  assert.equal(await unloadAllowed(), false, '只选图片也触发浏览器离开提示');
+  assert.equal(await browserConfirmation(page, navigate('draft'), false), true);
+  assert.deepEqual(await chosenFile(), { name: basename(media.firstImage), same: true });
+  const cancelTimeline = '.timeline-panel [data-action="timeline-cancel"]:not([hidden])';
+  await page.click(cancelTimeline);
+  assert.equal((await chosenFile()).name, null);
+  assert.equal(await unloadAllowed(), true, '取消修改后移除浏览器离开提示');
+  await closeTimeline(page);
+}
+
 async function run() {
   const directory = await mkdtemp(join(tmpdir(), 'director-console-e2e-'));
   const env = { ...process.env, TMPDIR: directory };
@@ -808,6 +943,7 @@ async function run() {
     await verifyTimelineCrossEdit(page, project);
     await verifyCustomTrack(page, project, media);
     await verifyEditConflict(page, project, media);
+    await verifyUnsavedNavigation(page, project, media);
     const saved = await json(project);
     assert.equal(saved.assets.length, 8);
     assert.deepEqual(page.exceptions, [], '浏览器运行异常');
@@ -834,7 +970,7 @@ for (const [name, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
 try {
   await run();
   signal.throwIfAborted();
-  console.log('项目创建、总览及自定义轨、并发保存、生成批次与接力、有声预演、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
+  console.log('项目创建、总览及自定义轨、并发保存、离开编辑保护、生成批次与接力、有声预演、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
 } catch (error) {
   console.error(signal.aborted ? signal.reason.message : error);
   process.exitCode ||= 1;

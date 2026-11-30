@@ -89,7 +89,7 @@ function actor(project: Project, target: TimelineTarget, editors: DraftEditors):
     <div class="actions"><button class="button" type="submit">保存出场</button></div></form>` : ''}
     ${editors.entity('characters', person)}<h3>出场镜头</h3>${list(appearances.map((item) =>
       timelineButton('timeline-open', 'cast', `${item.id} · ${item.title}`, { id: person.id, shotId: item.id })))}
-    <form class="stack" data-form="timeline-cast-jump" data-id="${escapeHtml(person.id)}">
+    <form class="stack" data-form="timeline-cast-jump" data-navigation data-id="${escapeHtml(person.id)}">
       <label class="field">选择镜头<select name="shot_id" required>${project.draft.shots.map((item) => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.id)} · ${escapeHtml(item.title)}</option>`).join('')}</select></label>
       <div class="actions"><button class="button" type="submit">编辑出场</button></div>
     </form>`;

@@ -1,5 +1,6 @@
 import { bindCustomTrackEditor } from './modules/custom-tracks.js';
 import { canRetryMarkerImage, rebaseChange, unchangedShot } from './modules/edit-conflict.js';
+import { EditorDrafts } from './modules/editor-drafts.js';
 import { bindGenerationEditor, generationView, readGenerationBatch } from './modules/generation.js';
 import { overviewView, zoomOverview } from './modules/overview.js';
 import { audioPanel, Preview, previewView } from './modules/preview.js';
@@ -21,6 +22,7 @@ const conflictRetry = conflictPanel.querySelector<HTMLButtonElement>('[data-acti
 const conflictReload = conflictPanel.querySelector<HTMLButtonElement>('[data-action=edit-conflict-reload]')!;
 const projectDialog = document.querySelector<HTMLDialogElement>('#project-dialog')!;
 const createProjectForm = document.querySelector<HTMLFormElement>('#create-project')!;
+const drafts = new EditorDrafts();
 const tabs: Record<Tab, string> = { overview: '总览', draft: '剧情与分镜', generation: '生成批次', preview: '有声预演', review: '视频审查' };
 const uploadAccept: Record<AssetKind, string> = { image: 'image/*', audio: 'audio/*', video: 'video/mp4,.mp4' };
 
@@ -33,12 +35,12 @@ let selectedBatchId: string | null = null;
 let overviewZoom = 0;
 let overviewScroll = 0;
 let timelineTarget: TimelineTarget | null = null;
-let timelineDirty = false;
 let timelineTrigger: HTMLButtonElement | undefined;
 let releaseTimelinePreview: (() => void) | undefined;
 let timelineReturn: { shotId: string | null; takeId: string | null; zoom: number; scroll: number } | null = null;
 let busy = false;
 let notificationTimeout = 0;
+let unloadGuard = false;
 
 type RevisionWrite = (revision: number) => Promise<void>;
 
@@ -151,6 +153,7 @@ async function work(label: string, action: () => Promise<void>, edit?: ProjectEd
   const focused = document.activeElement;
   busy = true;
   app.inert = true;
+  createProjectForm.inert = true;
   preview.pause();
   workStatus.textContent = label;
   picker.querySelector('select')?.setAttribute('disabled', '');
@@ -166,8 +169,10 @@ async function work(label: string, action: () => Promise<void>, edit?: ProjectEd
   } finally {
     busy = false;
     app.inert = false;
+    createProjectForm.inert = false;
     workStatus.textContent = '';
     updateConflictPanel();
+    updateDraftControls();
     if (focused instanceof HTMLElement && focused.isConnected && focused !== document.body && document.activeElement === document.body) {
       focused.focus({ preventScroll: true });
     }
@@ -184,6 +189,7 @@ function sendEdit(edit: ProjectEdit, write: RevisionWrite, revision: number): Pr
 
 function submitEdit(edit: ProjectEdit, write: RevisionWrite): Promise<void> {
   if (editConflict) return work('正在重新核对项目修订', () => inspectConflict(edit.base, edit));
+  if (!confirmLeavingEditors(edit.form)) return Promise.resolve();
   return sendEdit(edit, write, edit.base.revision);
 }
 
@@ -195,7 +201,6 @@ function reloadConflict(): void {
     editConflict = null;
     timelineTarget = null;
     timelineTrigger = undefined;
-    timelineDirty = false;
     setProject(latest);
   });
 }
@@ -211,7 +216,6 @@ function setProject(item: Project): void {
     overviewZoom = 0;
     overviewScroll = 0;
     timelineTarget = timelineReturn = null;
-    timelineDirty = false;
     tab = item.draft.shots.length ? 'overview' : 'draft';
   }
   item.generation_batches ??= [];
@@ -240,7 +244,6 @@ function saveChange(change: Change, message = '已保存', focus?: ChangeFocus, 
     if (focus?.shotId) selectedShotId = focus.shotId;
     if (focus?.batchId !== undefined) selectedBatchId = focus.batchId;
     if (focus?.timeline) timelineTarget = focus.timeline;
-    if (tab === 'overview') timelineDirty = false;
     setProject(updated);
     notify(message);
   };
@@ -253,12 +256,14 @@ function saveChange(change: Change, message = '已保存', focus?: ChangeFocus, 
   }, send(change));
 }
 
-function selection(id: string, takeId: string | null = null): void {
+function selection(id: string, takeId: string | null = null): boolean {
+  if (!confirmLeavingEditors()) return false;
   preview.pause();
   selectedShotId = id;
   selectedTakeId = takeId;
   preview.frame = timedShots(project!).find(({ shot }) => shot.id === id)?.start ?? 0;
   render();
+  return true;
 }
 
 function projectBar(): string {
@@ -271,7 +276,8 @@ function projectBar(): string {
       ? `<a class="button button-primary" href="${escapeHtml(`${projectUrl(project!.id)}/export`)}" download>导出选用素材</a>`
       : '';
   const back = timelineReturn && tab !== 'overview' ? '<button type="button" class="button" data-action="timeline-return">返回总览定位</button>' : '';
-  return `<div class="project-bar"><nav class="tabs" aria-label="项目工作区">${tabButtons}</nav><div class="project-actions">${back}${action}</div></div>`;
+  const cancel = tab !== 'overview' ? '<button type="button" class="button" data-action="editor-cancel" hidden>取消本页修改</button>' : '';
+  return `<div class="project-bar"><nav class="tabs" aria-label="项目工作区">${tabButtons}</nav><div class="project-actions">${back}${cancel}${action}</div></div>`;
 }
 
 function shotList(): string {
@@ -411,6 +417,8 @@ function render(): void {
   document.title = project ? `${project.title} · 导演台` : '导演台';
   if (!project) {
     app.innerHTML = '<main class="empty-state"><h1>从一个新故事开始</h1><p>写下剧情梗概，生成分镜草稿，再导入视频逐镜审查。</p><button type="button" class="button button-primary" data-action="new-project">新建项目</button></main>';
+    drafts.capture(document);
+    updateDraftControls();
     return;
   }
   if (tab === 'overview') {
@@ -450,12 +458,15 @@ function render(): void {
   }
   if (tab === 'preview') preview.refresh();
   restoreVideo(position, notify);
+  drafts.capture(document);
+  updateDraftControls();
 }
 
 function generateDraft(): Promise<void> {
+  const input = app.querySelector<HTMLFormElement>('form[data-form=project]');
+  if (!confirmLeavingEditors(input ?? undefined)) return Promise.resolve();
   return work('正在生成草稿…', async () => {
     let item = project!;
-    const input = app.querySelector<HTMLFormElement>('form[data-form=project]');
     if (input && !input.reportValidity()) return;
     if (input) {
       const fields = new FormData(input);
@@ -503,7 +514,6 @@ function chooseFile(kind: AssetKind): void {
           const cue = updated.audio.find((entry) => entry.asset_id === asset.id);
           timelineTarget = { kind: 'audio', id: cue?.id, shotId: shot.id };
         } else timelineTarget = { kind: kind === 'image' ? 'reference' : 'review', id: shot.id, entryId: kind === 'image' ? asset.id : selectedTakeId ?? undefined };
-        timelineDirty = false;
       }
       setProject(updated);
       notify(kind === 'video' ? '视频已导入为新版本' : '素材已关联到镜头');
@@ -517,7 +527,6 @@ function chooseFile(kind: AssetKind): void {
 }
 
 function moveShot(offset: number): void {
-  if (tab === 'overview' && !discardTimelineChanges()) return;
   const draft = structuredClone(project!.draft);
   const index = draft.shots.findIndex((shot) => shot.id === selectedShotId);
   const shot = draft.shots[index];
@@ -548,7 +557,6 @@ function blankShot(draft: Draft, sceneId: string, fps: number): Shot {
 }
 
 function addShot(sceneId: string, after?: string): void {
-  if (tab === 'overview' && !discardTimelineChanges()) return;
   const draft = structuredClone(project!.draft);
   const previous = after ?? draft.shots.filter((shot) => shot.scene_id === sceneId).at(-1)?.id;
   const index = draft.shots.findIndex((shot) => shot.id === previous);
@@ -561,15 +569,14 @@ function addShot(sceneId: string, after?: string): void {
 
 function formValue(form: FormData, name: string): string { return String(form.get(name) ?? '').trim(); }
 
-function discardTimelineChanges(): boolean {
-  return !timelineDirty || window.confirm('放弃详情面板中尚未保存的修改？');
+function confirmLeavingEditors(except?: HTMLFormElement, root: ParentNode = app): boolean {
+  return !drafts.hasChanges(root, except) || window.confirm('有未保存的修改。放弃修改并继续吗？');
 }
 
-function openTimeline(target: TimelineTarget, trigger?: HTMLButtonElement): void {
-  if (!project || tab !== 'overview' || !discardTimelineChanges()) return;
+function openTimeline(target: TimelineTarget, trigger?: HTMLButtonElement): boolean {
+  if (!project || tab !== 'overview' || !confirmLeavingEditors()) return false;
   if (trigger && !trigger.closest('.timeline-panel')) timelineTrigger = trigger;
   timelineTarget = target;
-  timelineDirty = false;
   const shotId = target.shotId ?? (['shot', 'reference', 'review'].includes(target.kind) ? target.id : undefined);
   const shot = shots().find((item) => item.id === shotId);
   if (shot) {
@@ -586,33 +593,18 @@ function openTimeline(target: TimelineTarget, trigger?: HTMLButtonElement): void
     const body = panel.querySelector<HTMLElement>('.timeline-panel-body')!;
     if (row) body.scrollTop += row.getBoundingClientRect().top - body.getBoundingClientRect().top;
   }
+  return true;
 }
 
 function closeTimeline(): void {
-  if (!discardTimelineChanges()) return;
+  if (!confirmLeavingEditors()) return;
   timelineTarget = null;
-  timelineDirty = false;
   render();
   const trigger = timelineTrigger;
   const same = trigger && [...app.querySelectorAll<HTMLButtonElement>('.overview button[data-action]')].find((button) =>
     ['action', 'kind', 'id', 'itemId', 'shotId'].every((key) => button.dataset[key] === trigger.dataset[key]));
   (same ?? app.querySelector<HTMLElement>('[data-action=timeline-add]'))?.focus({ preventScroll: true });
   timelineTrigger = undefined;
-}
-
-function openFullTimelinePage(page: 'preview' | 'review'): void {
-  if (!discardTimelineChanges()) return;
-  timelineDirty = false;
-  timelineReturn = {
-    shotId: selectedShotId, takeId: selectedTakeId, zoom: overviewZoom,
-    scroll: app.querySelector('.overview-viewport')?.scrollLeft ?? 0,
-  };
-  if (page === 'preview' && project) {
-    const start = timedShots(project).find(({ shot }) => shot.id === selectedShotId)?.start ?? 0;
-    const cue = project.audio.find((item) => item.id === timelineTarget?.id);
-    preview.frame = start + (cue?.offset_frames ?? 0);
-  }
-  switchTab(page);
 }
 
 function saveCustomTimelineEntry(item: Project, form: HTMLFormElement, fields: FormData): void {
@@ -638,7 +630,6 @@ function saveCustomTimelineEntry(item: Project, form: HTMLFormElement, fields: F
       upload.append('file', file);
       const { project: updated } = await request<{ project: Project }>(`${projectUrl(item.id)}/assets`, 'POST', upload);
       timelineTarget = target;
-      timelineDirty = false;
       selectedShotId = entry.shot_id;
       setProject(updated);
       notify('标注和图片已保存');
@@ -785,11 +776,20 @@ function submitEditor(form: HTMLFormElement): void {
   void save({ type: 'edit_draft', draft }, '已保存', focus);
 }
 
-function switchTab(next: Tab): void {
-  if (tab === next) return;
-  if (tab === 'overview' && !discardTimelineChanges()) return;
-  timelineDirty = false;
+function switchTab(next: Tab, fromTimeline = false): void {
+  if (tab === next || !confirmLeavingEditors()) return;
   preview.pause();
+  if (fromTimeline) {
+    timelineReturn = {
+      shotId: selectedShotId, takeId: selectedTakeId, zoom: overviewZoom,
+      scroll: app.querySelector('.overview-viewport')?.scrollLeft ?? 0,
+    };
+    if (next === 'preview' && project) {
+      const start = timedShots(project).find(({ shot }) => shot.id === selectedShotId)?.start ?? 0;
+      const cue = project.audio.find((item) => item.id === timelineTarget?.id);
+      preview.frame = start + (cue?.offset_frames ?? 0);
+    }
+  }
   if (next === 'overview' && timelineReturn) {
     selectedShotId = timelineReturn.shotId;
     selectedTakeId = timelineReturn.takeId;
@@ -803,14 +803,17 @@ function switchTab(next: Tab): void {
 
 function togglePreview(): void {
   if (preview.active) preview.pause();
-  else if (project) void preview.play(project);
+  else if (project) {
+    if (drafts.hasChanges(app)) {
+      if (!confirmLeavingEditors()) return;
+      render();
+    }
+    void preview.play(project);
+  }
 }
 
 document.addEventListener('click', (event) => {
   if (busy || !(event.target instanceof Element)) return;
-  const generationButton = event.target.closest('button[data-generation-action]:not(:disabled)');
-  if (generationButton?.closest('.timeline-panel')) markTimelineDirty();
-  if (generationButton) invalidateConflictRetry(generationButton);
   const button = event.target.closest<HTMLButtonElement>('button[data-action]');
   if (!button || button.disabled) return;
   const action = button.dataset.action;
@@ -837,8 +840,7 @@ document.addEventListener('click', (event) => {
           openTimeline({ kind: 'shot', id }, button);
           break;
         }
-        selection(id);
-        if (tab === 'overview') app.querySelector<HTMLElement>('.overview-clip[aria-current=true]')?.focus({ preventScroll: true });
+        if (selection(id) && tab === 'overview') app.querySelector<HTMLElement>('.overview-clip[aria-current=true]')?.focus({ preventScroll: true });
       }
       break;
     case 'overview-zoom-in': overviewZoom = zoomOverview(app, overviewZoom, overviewZoom + 1); break;
@@ -858,10 +860,12 @@ document.addEventListener('click', (event) => {
     }
     case 'timeline-close': closeTimeline(); break;
     case 'timeline-cancel':
-      if (timelineTarget) {
-        timelineDirty = false;
-        openTimeline(timelineTarget);
-      }
+      render();
+      app.querySelector<HTMLElement>('#timeline-panel-title')?.focus({ preventScroll: true });
+      break;
+    case 'editor-cancel':
+      render();
+      app.querySelector<HTMLElement>('.tab[aria-current]')?.focus({ preventScroll: true });
       break;
     case 'timeline-custom-entry-add':
       if (id ?? timelineTarget?.id) openTimeline({ kind: 'custom', id: id ?? timelineTarget?.id, entryId: '', shotId: button.dataset.shotId });
@@ -878,15 +882,16 @@ document.addEventListener('click', (event) => {
       if (project && asset?.kind === 'image') openImagePreview(project, [asset], asset.id);
       break;
     }
-    case 'timeline-full-preview': openFullTimelinePage('preview'); break;
-    case 'timeline-full-review': openFullTimelinePage('review'); break;
+    case 'timeline-full-preview': switchTab('preview', true); break;
+    case 'timeline-full-review': switchTab('review', true); break;
     case 'timeline-return': switchTab('overview'); break;
-    case 'generation-new': selectedBatchId = ''; render(); break;
+    case 'generation-new':
+      if (confirmLeavingEditors()) { selectedBatchId = ''; render(); }
+      break;
     case 'generation-select':
-      if (id) {
+      if (id && !button.matches('[aria-current=true]') && confirmLeavingEditors()) {
         selectedBatchId = id;
-        if (tab === 'generation') render();
-        else switchTab('generation');
+        render();
       }
       break;
     case 'generation-delete':
@@ -904,7 +909,7 @@ document.addEventListener('click', (event) => {
       break;
     case 'take':
       if (tab === 'overview' && shot && timelineTarget?.kind === 'review') openTimeline({ kind: 'review', id: shot.id, entryId: id });
-      else { selectedTakeId = id ?? null; render(); }
+      else if (id !== take?.id && confirmLeavingEditors()) { selectedTakeId = id ?? null; render(); }
       break;
     case 'generate-draft': void generateDraft(); break;
     case 'move-shot': moveShot(Number(button.dataset.step)); break;
@@ -915,7 +920,7 @@ document.addEventListener('click', (event) => {
       const owner = shots().find((item) => item.id === id);
       if (!project || !owner || !assetId) break;
       if (owner.id !== selectedShotId && !timelineTarget && !editConflict) {
-        selection(owner.id);
+        if (!selection(owner.id)) break;
         app.querySelector<HTMLElement>(`.overview-reference[data-id="${CSS.escape(owner.id)}"]`)?.focus({ preventScroll: true });
       }
       if (preview.active) preview.pause();
@@ -947,6 +952,7 @@ document.addEventListener('submit', (event) => {
   const form = event.target;
   if (editConflict && form !== editConflict.form) return;
   if (form === createProjectForm) {
+    if (!confirmLeavingEditors()) return;
     const data = new FormData(form);
     void work('正在创建项目', async () => {
       const item = await request<Project>('/api/projects', 'POST', { title: formValue(data, 'title'), premise: formValue(data, 'premise') });
@@ -957,12 +963,21 @@ document.addEventListener('submit', (event) => {
   } else submitEditor(form);
 });
 
-function markTimelineDirty(): void {
-  timelineDirty = true;
-  const error = app.querySelector<HTMLElement>('[data-timeline-error]');
-  if (error) error.hidden = true;
-  const cancel = app.querySelector<HTMLButtonElement>('[data-action=timeline-cancel]');
-  if (cancel) cancel.hidden = false;
+function guardUnload(event: BeforeUnloadEvent): void {
+  if (!drafts.hasChanges(document)) return;
+  event.preventDefault();
+  event.returnValue = '';
+}
+
+function updateDraftControls(): void {
+  const changed = drafts.hasChanges(app);
+  const cancel = app.querySelector<HTMLButtonElement>('[data-action=timeline-cancel],[data-action=editor-cancel]');
+  if (cancel) cancel.hidden = !changed || !!editConflict;
+  const pageChanged = changed || drafts.hasChanges(projectDialog);
+  if (pageChanged === unloadGuard) return;
+  unloadGuard = pageChanged;
+  if (pageChanged) window.addEventListener('beforeunload', guardUnload);
+  else window.removeEventListener('beforeunload', guardUnload);
 }
 
 function invalidateConflictRetry(target: Element): void {
@@ -971,11 +986,26 @@ function invalidateConflictRetry(target: Element): void {
   updateConflictPanel();
 }
 
+function editorChanged(event: Event): void {
+  if (!(event.target instanceof Element) || !event.target.closest('form[data-form]:not([data-navigation])')) return;
+  invalidateConflictRetry(event.target);
+  const error = event.target.closest('.timeline-panel')?.querySelector<HTMLElement>('[data-timeline-error]');
+  if (error) error.hidden = true;
+  updateDraftControls();
+}
+
+for (const kind of ['input', 'change', 'editor-change']) document.addEventListener(kind, editorChanged);
+
 document.addEventListener('input', (event) => {
-  if (event.target instanceof Element) invalidateConflictRetry(event.target);
-  if (event.target instanceof Element && event.target.closest('.timeline-panel form:not([data-form=timeline-cast-jump])')) markTimelineDirty();
   if (!(event.target instanceof HTMLInputElement)) return;
-  if (event.target.id === 'preview-seek') preview.seek(event.target.valueAsNumber);
+  if (event.target.id === 'preview-seek' && project && !busy) {
+    const frame = event.target.valueAsNumber;
+    const timing = timedShots(project);
+    const shot = timing.find(({ end }) => frame < end)?.shot ?? timing.at(-1)?.shot;
+    if ((editConflict || (shot?.id !== selectedShotId && !confirmLeavingEditors()))) {
+      event.target.value = String(Math.floor(preview.frame));
+    } else preview.seek(frame);
+  }
   if (event.target.id === 'overview-zoom-range' && !busy) overviewZoom = zoomOverview(app, overviewZoom, event.target.valueAsNumber);
 });
 
@@ -988,10 +1018,8 @@ app.addEventListener('wheel', (event) => {
 app.addEventListener('change', (event) => {
   if (busy || !(event.target instanceof HTMLSelectElement) || event.target.id !== 'overview-shot-jump') return;
   if (editConflict) { event.target.value = selectedShotId ?? ''; return; }
-  if (timelineTarget) {
-    openTimeline({ kind: 'shot', id: event.target.value });
-    if (timelineDirty) event.target.value = selectedShotId ?? '';
-  } else selection(event.target.value);
+  const moved = timelineTarget ? openTimeline({ kind: 'shot', id: event.target.value }) : selection(event.target.value);
+  if (!moved) { event.target.value = selectedShotId ?? ''; return; }
   const clip = app.querySelector<HTMLElement>('.overview-clip[aria-current=true]');
   clip?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   app.querySelector<HTMLElement>('#overview-shot-jump')?.focus({ preventScroll: true });
@@ -1007,15 +1035,14 @@ app.addEventListener('click', (event) => {
   const frame = Math.max(0, Math.min(end - 1, Math.floor((event.clientX - left) / width * end)));
   const shot = timing.find((entry) => entry.end > frame)?.shot;
   if (!shot) return;
-  if (timelineTarget) openTimeline({ kind: 'shot', id: shot.id });
-  else selection(shot.id);
-  if (!timelineDirty) preview.frame = frame;
+  const moved = timelineTarget ? openTimeline({ kind: 'shot', id: shot.id }) : selection(shot.id);
+  if (moved) preview.frame = frame;
 });
 
 picker.addEventListener('change', (event) => {
   if (!(event.target instanceof HTMLSelectElement) || busy || editConflict) return;
   const id = event.target.value;
-  if (tab === 'overview' && !discardTimelineChanges()) {
+  if (!confirmLeavingEditors()) {
     event.target.value = project?.id ?? '';
     return;
   }
@@ -1049,7 +1076,10 @@ document.addEventListener('keydown', (event) => {
 const preview = new Preview(app, () => project, (id) => {
   selectedShotId = id;
   selectedTakeId = null;
-  app.querySelector<HTMLElement>('#inspector')!.innerHTML = inspectorBody();
+  const inspector = app.querySelector<HTMLElement>('#inspector')!;
+  inspector.innerHTML = inspectorBody();
+  drafts.capture(inspector);
+  updateDraftControls();
 }, notify);
 
 render();

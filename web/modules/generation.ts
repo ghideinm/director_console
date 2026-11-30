@@ -122,6 +122,23 @@ function handoffFields(row: HTMLElement): HandoffFields {
     note: row.querySelector<HTMLTextAreaElement>('[name=handoff_note]')!.value };
 }
 
+function activeHandoffs(form: HTMLFormElement, mode: GenerationMode): GenerationHandoff[] {
+  return mode === 'frame_chain'
+    ? Array.from(form.querySelectorAll<HTMLElement>('.generation-handoff'), handoffFields).flatMap(({ enabled, ...edge }) =>
+      enabled ? [edge] : [])
+    : [];
+}
+
+export function generationDraftState(form: HTMLFormElement): object {
+  const fields = new FormData(form);
+  const mode = formMode(form);
+  return {
+    mode, title: fields.get('title'), note: fields.get('note'), trial: fields.has('trial'),
+    segments: Array.from(form.querySelectorAll<HTMLElement>('.generation-segment'), segmentFields),
+    handoffs: activeHandoffs(form, mode),
+  };
+}
+
 export function bindGenerationEditor(root: HTMLElement, project: Project): void {
   const form = root.querySelector<HTMLFormElement>('.generation-form');
   if (!form) return;
@@ -187,6 +204,7 @@ export function bindGenerationEditor(root: HTMLElement, project: Project): void 
     const focusControl = focusedRow?.querySelector<HTMLButtonElement>(`[data-generation-action=${action}]:not(:disabled)`)
       ?? focusedRow?.querySelector<HTMLInputElement>('[name=from_frame]') ?? addSelect;
     focusControl.focus();
+    form.dispatchEvent(new Event('editor-change', { bubbles: true }));
   });
 }
 
@@ -216,10 +234,7 @@ export function readGenerationBatch(form: HTMLFormElement, project: Project): Ge
     }
     segments.push({ shot_id: entry.shot_id, from_frame: from, to_frame: to, label: entry.label.trim() });
   }
-  const handoffs = mode === 'frame_chain'
-    ? Array.from(form.querySelectorAll<HTMLElement>('.generation-handoff'), handoffFields).flatMap(({ enabled, ...edge }) =>
-      enabled ? [{ ...edge, note: edge.note.trim() }] : [])
-    : [];
+  const handoffs = activeHandoffs(form, mode).map((edge) => ({ ...edge, note: edge.note.trim() }));
   const used = new Set(project.generation_batches.map((batch) => batch.id));
   let number = 1;
   const batchId = () => `M${String(number).padStart(2, '0')}`;
