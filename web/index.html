@@ -20,6 +20,16 @@
       <span id="work-status" class="work-status" role="status" aria-live="polite"></span>
       <button class="button button-quiet header-button" type="button" data-action="new-project"><span aria-hidden="true">＋</span> 新项目</button>
     </header>
+    <aside class="edit-conflict" aria-labelledby="edit-conflict-title" hidden>
+      <div>
+        <h2 id="edit-conflict-title">项目已更新</h2>
+        <p data-edit-conflict-message role="status"></p>
+      </div>
+      <div class="actions">
+        <button type="button" class="button button-primary" data-action="edit-conflict-retry">保留修改并重试</button>
+        <button type="button" class="button" data-action="edit-conflict-reload">载入最新版</button>
+      </div>
+    </aside>
     <div id="app" aria-live="off"></div>
     <div id="notifications" class="notifications" aria-live="polite" aria-atomic="true"></div>
     <dialog id="project-dialog" aria-labelledby="project-dialog-label">

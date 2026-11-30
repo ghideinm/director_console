@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { BrowserPage, chromeExecutable, launch, retry } from './browser.mjs';
@@ -633,6 +633,148 @@ async function verifyCustomTrack(page, project, media) {
   assert.deepEqual(await page.evaluate(existingRows), standardLanes);
 }
 
+async function verifyEditConflict(page, project, media) {
+  const initial = await json(project);
+  const track = initial.custom_tracks[0];
+  const marker = track.entries.find((entry) => entry.shot_id === 'S03');
+  const button = `.overview-custom-marker[data-item-id="${marker.id}"]`;
+  const entrySelector = '.timeline-panel form[data-form="custom-entry"]';
+  const submitSelector = `${entrySelector} button[type="submit"]`;
+  const editElsewhere = (revision, change) => json(`${project}/changes`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expected_revision: revision, change }),
+  });
+  const draftState = (remember = false) => page.evaluate(`(() => {
+    const form = document.querySelector(${JSON.stringify(entrySelector)});
+    const file = form.elements.file.files[0];
+    if (${remember}) window.e2eConflictDraft = { form, file };
+    return {
+      sameForm: form === window.e2eConflictDraft.form,
+      sameFile: file === window.e2eConflictDraft.file,
+      label: form.elements.label.value,
+      name: file?.name,
+      preview: form.querySelector('.custom-entry-preview img').src,
+    };
+  })()`);
+  const typeLabel = (label) => page.evaluate(`(() => {
+    const input = document.querySelector(${JSON.stringify(entrySelector)}).elements.label;
+    input.value = ${JSON.stringify(label)};
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  const prepareDraft = async (label, image) => {
+    await page.click(button);
+    await chooseTimelineImage(page, image);
+    await typeLabel(label);
+    const draft = await draftState(true);
+    assert.equal(draft.name, basename(image));
+    assert(draft.preview.startsWith('blob:'));
+    return draft;
+  };
+  const submitStale = async () => {
+    await page.click(submitSelector);
+    await page.until(`document.querySelector('.edit-conflict:not([hidden]) [data-action="edit-conflict-reload"]')
+      && !document.querySelector('#work-status').textContent`, '冲突信息显示在保留的编辑表单旁');
+  };
+
+  const firstLabel = '保留未保存的配图和标记';
+  const firstDraft = await prepareDraft(firstLabel, media.secondImage);
+  const unrelated = { type: 'update_project', title: '另一入口修改名称', premise: '另一入口更新项目梗概。' };
+  const current = await editElsewhere(initial.revision, unrelated);
+  await page.evaluate(`(() => {
+    const fetchProject = window.fetch;
+    window.fetch = (url, options) => {
+      if (options?.method === 'GET' && new URL(url, location.href).pathname === ${JSON.stringify(new URL(project).pathname)}) {
+        window.fetch = fetchProject;
+        return Promise.reject(new TypeError('模拟一次读取最新版失败'));
+      }
+      return fetchProject(url, options);
+    };
+  })()`);
+  await submitStale();
+  assert.deepEqual(await draftState(), firstDraft, '无关改动产生的 409 不替换编辑节点、文件或本地预览');
+  assert.deepEqual(await json(project), current, '冲突提交不产生标注或素材的部分更新');
+  const retryConflict = '.edit-conflict [data-action="edit-conflict-retry"]';
+  assert.equal(await page.evaluate(`document.querySelector(${JSON.stringify(retryConflict)}).textContent`), '重新核对最新版');
+  await page.click(retryConflict);
+  await page.until(`document.querySelector(${JSON.stringify(retryConflict)}).textContent === '保留修改并重试'
+    && !document.querySelector(${JSON.stringify(retryConflict)}).disabled`, '恢复读到最新版后才允许写入');
+  assert.deepEqual(await draftState(), firstDraft);
+  await page.click('.edit-conflict [data-action="edit-conflict-retry"]');
+  const retried = await retry(async () => {
+    const saved = await json(project);
+    return saved.revision > current.revision && saved;
+  }, '使用最新修订重试未变化对象的保存', signal);
+  await page.until(`!document.querySelector('.edit-conflict:not([hidden])') && !document.querySelector('#work-status').textContent`, '重试后结束冲突状态');
+  assert.equal(retried.title, unrelated.title);
+  assert.equal(retried.premise, unrelated.premise);
+  assert.equal(retried.assets.length, current.assets.length + 1);
+  assert.equal(retried.assets.at(-1).name, basename(media.secondImage));
+  assert.deepEqual(retried.custom_tracks[0].entries.find(({ id }) => id === marker.id),
+    { ...marker, label: firstLabel, image_asset_id: retried.assets.at(-1).id });
+
+  const secondDraft = await prepareDraft('本地仍未保存的第二次修改', media.firstImage);
+  const remoteLabel = '另一入口已保存本标记';
+  const tracks = retried.custom_tracks.map((item) => ({
+    ...item, entries: item.entries.map((entry) => entry.id === marker.id ? { ...entry, label: remoteLabel } : entry),
+  }));
+  const sameTarget = await editElsewhere(retried.revision, { type: 'set_custom_tracks', tracks });
+  await submitStale();
+  assert.deepEqual(await draftState(), secondDraft, '同对象冲突仍保留在本地编辑中的表单与文件');
+  assert.equal(await page.evaluate(`Boolean(document.querySelector('.edit-conflict [data-action="edit-conflict-retry"]:not(:disabled):not([hidden])'))`), false);
+  if (await page.evaluate(`!document.querySelector(${JSON.stringify(submitSelector)}).disabled`)) {
+    await submitStale();
+    assert.deepEqual(await draftState(), secondDraft);
+  }
+  assert.deepEqual(await json(project), sameTarget, '不可重试的提交不覆盖对方的更新');
+
+  await acceptBrowserConfirmation(page, '.edit-conflict [data-action="edit-conflict-reload"]');
+  await page.until(`!document.querySelector('.edit-conflict:not([hidden])') && !document.querySelector('#work-status').textContent`, '显式放弃本地草稿并加载最新版');
+  await page.click(button);
+  const reloaded = await page.evaluate(`(() => {
+    const form = document.querySelector(${JSON.stringify(entrySelector)});
+    return [form.elements.label.value, form.elements.file.files.length];
+  })()`);
+  assert.deepEqual(reloaded, [remoteLabel, 0]);
+  assert.deepEqual(await json(project), sameTarget);
+
+  await typeLabel('第一次提交的文字');
+  const originalTextDraft = await draftState(true);
+  const sibling = sameTarget.custom_tracks[0].entries.find(({ id }) => id !== marker.id);
+  const siblingLabel = '另一入口修改同轨的另一标记';
+  const siblingTracks = sameTarget.custom_tracks.map((item) => ({
+    ...item, entries: item.entries.map((entry) => entry.id === sibling.id ? { ...entry, label: siblingLabel } : entry),
+  }));
+  const differentEntry = await editElsewhere(sameTarget.revision, { type: 'set_custom_tracks', tracks: siblingTracks });
+  const retrySelector = '.edit-conflict [data-action="edit-conflict-retry"]';
+  const retryEnabled = `document.querySelector(${JSON.stringify(retrySelector)})?.matches(':enabled')`;
+  await submitStale();
+  await page.until(retryEnabled, '允许重试同轨中未被对方修改的标注');
+  assert.deepEqual(await draftState(), originalTextDraft);
+
+  const newestLabel = '冲突后输入的最新文字';
+  await typeLabel(newestLabel);
+  assert.equal(await page.evaluate(retryEnabled), false, '后来输入使旧重试失效');
+  const newestDraft = { ...originalTextDraft, label: newestLabel };
+  assert.deepEqual(await draftState(), newestDraft);
+  assert.deepEqual(await json(project), differentEntry);
+
+  await submitStale();
+  await page.until(retryEnabled, '重新提交后允许重试最新草稿');
+  assert.deepEqual(await draftState(), newestDraft);
+  assert.deepEqual(await json(project), differentEntry);
+  await page.click(retrySelector);
+  const merged = await retry(async () => {
+    const saved = await json(project);
+    return saved.revision > differentEntry.revision && saved;
+  }, '合并保存同轨的两处独立修改', signal);
+  await page.until(`!document.querySelector('.edit-conflict:not([hidden])') && !document.querySelector('#work-status').textContent`, '文字标注重试后退出冲突状态');
+  assert.equal(merged.revision, differentEntry.revision + 1);
+  assert.deepEqual(merged.assets, differentEntry.assets);
+  assert.deepEqual(merged.custom_tracks, siblingTracks.map((item) => ({
+    ...item, entries: item.entries.map((entry) => entry.id === marker.id ? { ...entry, label: newestLabel } : entry),
+  })));
+}
+
 async function run() {
   const directory = await mkdtemp(join(tmpdir(), 'director-console-e2e-'));
   const env = { ...process.env, TMPDIR: directory };
@@ -665,8 +807,9 @@ async function run() {
     await verifyGenerationBatch(page, project);
     await verifyTimelineCrossEdit(page, project);
     await verifyCustomTrack(page, project, media);
+    await verifyEditConflict(page, project, media);
     const saved = await json(project);
-    assert.equal(saved.assets.length, 7);
+    assert.equal(saved.assets.length, 8);
     assert.deepEqual(page.exceptions, [], '浏览器运行异常');
   } finally {
     try {
@@ -691,7 +834,7 @@ for (const [name, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
 try {
   await run();
   signal.throwIfAborted();
-  console.log('项目创建、总览及自定义轨、生成批次与接力、有声预演、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
+  console.log('项目创建、总览及自定义轨、并发保存、生成批次与接力、有声预演、视频审查和剪辑导出均通过浏览器端到端验收。临时项目及浏览器数据已清理。');
 } catch (error) {
   console.error(signal.aborted ? signal.reason.message : error);
   process.exitCode ||= 1;

@@ -95,6 +95,7 @@ export function bindCustomTrackEditor(root: HTMLElement, project: Project): (() 
   clear.addEventListener('click', () => {
     file.value = '';
     show();
+    file.dispatchEvent(new Event('input', { bubbles: true }));
   });
   return release;
 }
