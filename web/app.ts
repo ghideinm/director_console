@@ -1,8 +1,9 @@
 import { bindCustomTrackEditor } from './modules/custom-tracks.js';
 import { canRetryMarkerImage, rebaseChange, unchangedShot } from './modules/edit-conflict.js';
 import { EditorDrafts } from './modules/editor-drafts.js';
+import { checkSelectedExport, downloadSelectedExport } from './modules/export.js';
 import { bindGenerationEditor, generationView, readGenerationBatch } from './modules/generation.js';
-import { overviewView, zoomOverview } from './modules/overview.js';
+import { bindOverviewMarkers, overviewView, zoomOverview } from './modules/overview.js';
 import { audioPanel, Preview, previewView } from './modules/preview.js';
 import { assetById, projectUrl, sceneGroups, timedShots } from './modules/project.js';
 import type { Asset, AssetKind, Change, CustomTrackEntry, Draft, Entity, Project, ProjectSummary, Scene, Shot, Tab, Take, TakeStatus } from './modules/project.js';
@@ -37,10 +38,12 @@ let overviewScroll = 0;
 let timelineTarget: TimelineTarget | null = null;
 let timelineTrigger: HTMLButtonElement | undefined;
 let releaseTimelinePreview: (() => void) | undefined;
+let releaseOverviewMarkers: (() => void) | undefined;
 let timelineReturn: { shotId: string | null; takeId: string | null; zoom: number; scroll: number } | null = null;
 let busy = false;
 let notificationTimeout = 0;
 let unloadGuard = false;
+let exportConflict: { projectId: string; seen: number; latest: string | null } | null = null;
 
 type RevisionWrite = (revision: number) => Promise<void>;
 
@@ -207,6 +210,7 @@ function reloadConflict(): void {
 
 function setProject(item: Project): void {
   preview.pause();
+  if (exportConflict && (exportConflict.projectId !== item.id || exportConflict.seen !== item.revision)) exportConflict = null;
   if (project?.id !== item.id) {
     const reviewShot = item.draft.shots.find((shot) => shot.selected_take_id)
       ?? item.draft.shots.find((shot) => shot.takes.length > 0);
@@ -273,11 +277,51 @@ function projectBar(): string {
   const action = tab === 'draft' && !hasDraft()
     ? '<button class="button button-primary" type="button" data-action="generate-draft">生成整套草稿</button>'
     : tab === 'review' && hasSelection
-      ? `<a class="button button-primary" href="${escapeHtml(`${projectUrl(project!.id)}/export`)}" download>导出选用素材</a>`
+      ? `<button class="button button-primary" type="button" data-action="export-selected" data-revision="${project!.revision}">导出选用素材</button>`
       : '';
   const back = timelineReturn && tab !== 'overview' ? '<button type="button" class="button" data-action="timeline-return">返回总览定位</button>' : '';
   const cancel = tab !== 'overview' ? '<button type="button" class="button" data-action="editor-cancel" hidden>取消本页修改</button>' : '';
-  return `<div class="project-bar"><nav class="tabs" aria-label="项目工作区">${tabButtons}</nav><div class="project-actions">${back}${cancel}${action}</div></div>`;
+  const status = tab === 'review' ? `<aside class="export-conflict" data-export-conflict ${exportConflict ? '' : 'hidden'}>
+    <p role="status" data-export-message>${escapeHtml(exportConflictMessage())}</p>
+    <button type="button" class="button" data-action="export-refresh">载入最新审查</button></aside>` : '';
+  return `<div class="project-bar"><nav class="tabs" aria-label="项目工作区">${tabButtons}</nav><div class="project-actions">${back}${cancel}${action}</div></div>${status}`;
+}
+
+function exportConflictMessage(): string {
+  if (!exportConflict) return '';
+  const { seen, latest } = exportConflict;
+  const newer = latest && /^\d+$/.test(latest) ? `项目已更新到修订 ${latest}` : '项目已更新';
+  return `当前审查页显示修订 ${seen}，${newer}。请载入最新版核对镜序和选用版本后再导出。`;
+}
+
+function exportSelected(): void {
+  const item = project;
+  if (!item || tab !== 'review') return;
+  void work('正在核对交剪修订', async () => {
+    const result = await checkSelectedExport(item);
+    if ('currentRevision' in result) {
+      exportConflict = { projectId: item.id, seen: item.revision, latest: result.currentRevision };
+      const status = app.querySelector<HTMLElement>('[data-export-conflict]');
+      if (status) {
+        status.querySelector<HTMLElement>('[data-export-message]')!.textContent = exportConflictMessage();
+        status.hidden = false;
+      }
+      return;
+    }
+    downloadSelectedExport(result.url);
+    notify('正在生成交剪包，完成后由浏览器下载。');
+  });
+}
+
+function refreshExportReview(): void {
+  const item = project;
+  if (!item || tab !== 'review' || !confirmLeavingEditors()) return;
+  void work('正在载入最新审查', async () => {
+    const latest = await request<Project>(projectUrl(item.id));
+    selectedTakeId = latest.draft.shots.find((shot) => shot.id === selectedShotId)?.selected_take_id ?? null;
+    exportConflict = null;
+    setProject(latest);
+  });
 }
 
 function shotList(): string {
@@ -403,6 +447,8 @@ function render(): void {
   const position = videoPosition();
   releaseTimelinePreview?.();
   releaseTimelinePreview = undefined;
+  releaseOverviewMarkers?.();
+  releaseOverviewMarkers = undefined;
   const detailScroll = app.querySelector('.timeline-panel-body')?.scrollTop ?? 0;
   const formerOverview = app.querySelector<HTMLElement>('.overview');
   if (formerOverview && formerOverview.dataset.project === project?.id) {
@@ -433,6 +479,7 @@ function render(): void {
     app.innerHTML = `${projectBar()}${overviewView(project, activeShot(), overviewZoom)}${details}`;
     const viewport = app.querySelector('.overview-viewport');
     if (viewport) viewport.scrollLeft = overviewScroll;
+    releaseOverviewMarkers = bindOverviewMarkers(app);
     const inspector = app.querySelector<HTMLElement>('.timeline-panel');
     if (inspector) {
       releaseTimelinePreview = bindCustomTrackEditor(inspector, project);
@@ -834,6 +881,8 @@ document.addEventListener('click', (event) => {
     case 'new-project': projectDialog.showModal(); break;
     case 'close-new-project': projectDialog.close(); break;
     case 'tab': switchTab(button.dataset.tab as Tab); break;
+    case 'export-selected': exportSelected(); break;
+    case 'export-refresh': refreshExportReview(); break;
     case 'shot':
       if (id) {
         if (tab === 'overview' && timelineTarget) {

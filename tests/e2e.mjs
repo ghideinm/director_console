@@ -331,24 +331,123 @@ async function verifyReview(page, media, alternateReference) {
   await page.until(`document.querySelector('#review-video')?.currentTime === 0.625`, '点击批注跳回原时间');
 }
 
-async function verifyExport(page, directory, media, env) {
-  const downloads = join(directory, 'downloads');
-  await mkdir(downloads);
-  await page.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
-  await page.click('a[download]');
+async function readExport(downloads, env) {
   const filename = await retry(async () => (await readdir(downloads)).find((entry) => entry === 'director-edit.zip'), '下载剪辑 ZIP', signal);
   const archive = join(downloads, filename);
   const extract = async (entry) => (await exec('unzip', ['-p', archive, entry], {
     env, signal, timeout: 10_000, encoding: 'buffer',
   })).stdout;
-  const manifest = JSON.parse(await extract('edit-list.json'));
+  return { manifest: JSON.parse(await extract('edit-list.json')), extract };
+}
+
+async function verifyExport(page, project, directory, media, env) {
+  const downloads = join(directory, 'downloads');
+  await mkdir(downloads);
+  await page.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
+  const reviewed = await json(project);
+  await page.click('[data-action="export-selected"]');
+  const { manifest, extract } = await readExport(downloads, env);
   assert.equal(manifest.title, title);
   assert.equal(manifest.fps, 24);
+  assert.equal(manifest.revision, reviewed.revision);
   assert.deepEqual(manifest.shots.map((shot) => [shot.shot_id, shot.planned_start_frame, shot.planned_duration_frames, shot.selected_version]),
     [['S01', 0, 36, 2], ['S02', 36, 36, null]]);
   assert.equal(manifest.shots[1].file, null);
   assert.equal(manifest.shots[0].video_duration_ms, 1500);
   assert.deepEqual(await extract(manifest.shots[0].file), await readFile(media.secondVideo));
+}
+
+async function verifyPinnedExport(page, browserDebugUrl, project, directory, media, env) {
+  const downloads = join(directory, 'revision-downloads');
+  await mkdir(downloads);
+  await page.click('[data-action="tab"][data-tab="review"]');
+  await page.click('.shot-item[data-id="S01"]');
+  const visibleShots = `Array.from(document.querySelectorAll('.shot-item'), (button) => button.dataset.id)`;
+  const visibleSelection = `Array.from(document.querySelectorAll('.take-button')).find((button) => button.textContent.includes('选用'))?.querySelector('.take-id')?.textContent`;
+  const visibleRevision = `document.querySelector('[data-action="export-selected"]').dataset.revision`;
+  const before = await json(project);
+  assert.deepEqual(await page.evaluate(visibleShots), ['S01', 'S02', 'S03']);
+  assert.equal(await page.evaluate(visibleSelection), 'v02');
+  assert.equal(await page.evaluate(visibleRevision), String(before.revision));
+
+  const pinned = (revision, method) => fetch(`${project}/export?expected_revision=${revision}`, {
+    method, signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+  });
+  assert.equal((await pinned(before.revision, 'HEAD')).status, 200);
+  const editElsewhere = (expected_revision, change) => json(`${project}/changes`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expected_revision, change }),
+  });
+  const [first, second, third] = before.draft.shots;
+  const firstTake = first.takes.find((take) => take.version === 1);
+  const reordered = await editElsewhere(before.revision, { type: 'edit_draft', draft: { ...before.draft, shots: [second, first, third] } });
+  const approved = await editElsewhere(reordered.revision, {
+    type: 'set_take_status', shot_id: first.id, take_id: firstTake.id, status: 'approved',
+  });
+  const latest = await editElsewhere(approved.revision, {
+    type: 'select_take', shot_id: first.id, take_id: firstTake.id,
+  });
+  const staleHead = await pinned(before.revision, 'HEAD');
+  assert.equal(staleHead.status, 409);
+  assert.equal(await staleHead.text(), '');
+  const staleGet = await pinned(before.revision, 'GET');
+  assert.equal(staleGet.status, 409);
+  assert.equal(staleGet.headers.get('content-disposition'), null);
+  assert.equal(typeof (await staleGet.json()).error, 'string');
+
+  const checkedRevisions = [];
+  const downloadedRevisions = [];
+  const exportPath = new URL(`${project}/export`).pathname;
+  const observeHead = ({ data }) => {
+    const { method, params } = JSON.parse(data);
+    if (method === 'Network.requestWillBeSent' && params.request.method === 'HEAD') {
+      const url = new URL(params.request.url);
+      if (url.pathname === exportPath) checkedRevisions.push(url.searchParams.get('expected_revision'));
+    }
+  };
+  const observeDownload = ({ data }) => {
+    const { method, params } = JSON.parse(data);
+    if (method === 'Browser.downloadWillBegin') {
+      const url = new URL(params.url);
+      if (url.pathname === exportPath) downloadedRevisions.push(url.searchParams.get('expected_revision'));
+    }
+  };
+  await page.send('Network.enable');
+  page.socket.addEventListener('message', observeHead);
+  const browser = new BrowserPage(browserDebugUrl, signal);
+  try {
+    // Chromium reports the new-tab attachment on the browser target.
+    await retry(() => browser.socket.readyState === WebSocket.OPEN, '连接浏览器下载事件', signal);
+    browser.socket.addEventListener('message', observeDownload);
+    await browser.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads, eventsEnabled: true });
+    await page.click('[data-action="export-selected"]');
+    await page.until(`document.querySelector('[data-export-conflict]:not([hidden]) [data-action="export-refresh"]')`, '过期审查页提示重新核对而不导出');
+    assert.deepEqual(checkedRevisions, [String(before.revision)]);
+    assert.deepEqual(downloadedRevisions, []);
+    assert.deepEqual(await readdir(downloads), []);
+    assert.deepEqual(await page.evaluate(visibleShots), ['S01', 'S02', 'S03']);
+    assert.equal(await page.evaluate(visibleSelection), 'v02');
+    assert.equal(await page.evaluate(visibleRevision), String(before.revision));
+
+    await page.click('[data-action="export-refresh"]');
+    await page.until(`!document.querySelector('#work-status').textContent
+      && document.querySelector('.shot-item').dataset.id === 'S02' && (${visibleSelection}) === 'v01'`, '显式刷新后显示新镜序和选中的 v01');
+    const reviewedOrder = await page.evaluate(visibleShots);
+    assert.deepEqual(reviewedOrder, ['S02', 'S01', 'S03']);
+    assert.equal(await page.evaluate(visibleRevision), String(latest.revision));
+    await page.click('[data-action="export-selected"]');
+    const { manifest, extract } = await readExport(downloads, env);
+    assert.deepEqual(checkedRevisions, [String(before.revision), String(latest.revision)]);
+    assert.deepEqual(downloadedRevisions, [String(latest.revision)]);
+    assert.equal(manifest.revision, latest.revision);
+    assert.deepEqual(manifest.shots.map((shot) => shot.shot_id), reviewedOrder);
+    assert.deepEqual(manifest.shots.map((shot) => shot.planned_start_frame), [0, 36, 72]);
+    assert.deepEqual(manifest.shots.map((shot) => shot.selected_version), [null, 1, null]);
+    assert.deepEqual(await extract(manifest.shots[1].file), await readFile(media.firstVideo));
+  } finally {
+    browser.close();
+    page.socket.removeEventListener('message', observeHead);
+    await page.send('Network.disable');
+  }
 }
 
 const batchForm = 'form[data-form="generation-batch"]';
@@ -910,6 +1009,61 @@ async function verifyUnsavedNavigation(page, project, media) {
   await closeTimeline(page);
 }
 
+async function verifyAdjacentMarkers(page, project) {
+  const current = await json(project);
+  const [before, after] = current.draft.shots;
+  const track = {
+    id: 'boundary-check',
+    title: '剪辑点检查',
+    entries: [
+      { id: 'before-cut', shot_id: before.id, offset_frames: before.duration_frames - 1, label: '前镜末帧', image_asset_id: null },
+      { id: 'after-cut', shot_id: after.id, offset_frames: 0, label: '后镜首帧', image_asset_id: null },
+    ],
+  };
+  await json(`${project}/changes`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expected_revision: current.revision,
+      change: { type: 'set_custom_tracks', tracks: [...current.custom_tracks, track] } }),
+  });
+  await page.send('Page.reload');
+  const row = '.overview-custom[data-track-id="boundary-check"]';
+  const markers = `${row} .overview-point`;
+  await page.until(`document.querySelectorAll(${JSON.stringify(markers)}).length === 2`, '载入切点两侧的相邻标记');
+  const readAnchors = () => page.evaluate(`[...document.querySelectorAll(${JSON.stringify(markers)})]
+    .map((button) => button.style.getPropertyValue('--start'))`);
+  const anchors = await readAnchors();
+  const points = `(() => [...document.querySelectorAll(${JSON.stringify(markers)})].map((button) => {
+    const rect = button.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    const hit = document.elementFromPoint(x, y)?.closest('.overview-custom-marker');
+    return { id: button.dataset.itemId, x, y, hit: hit?.dataset.itemId };
+  }))()`;
+  const reveal = () => page.evaluate(`document.querySelector(${JSON.stringify(row)})
+    .scrollIntoView({ block: 'center', inline: 'nearest' })`);
+  const separatelyClickable = `(${points}).every(({ id, hit }) => id === hit)`;
+  for (const width of [1360, 390]) {
+    await page.send('Emulation.setDeviceMetricsOverride', { width, height: 850, deviceScaleFactor: 1, mobile: false });
+    await reveal();
+    await page.until(separatelyClickable, '全览时切点两侧的标记各自可点');
+    assert.deepEqual(await readAnchors(), anchors);
+  }
+  await page.click('[data-action="overview-zoom-in"]');
+  await reveal();
+  await page.until(separatelyClickable, '窄屏放大后标记仍分别命中');
+  const scroll = (await overviewZoom(page)).scroll;
+  for (const entry of track.entries) {
+    await reveal();
+    const { x, y } = (await page.evaluate(points)).find(({ id }) => id === entry.id);
+    await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+    await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+    const open = await page.evaluate(`document.querySelector('form[data-form="custom-entry"]')?.dataset.entryId`);
+    assert.equal(open, entry.id, '点击命中对应标注');
+    assert.equal((await overviewZoom(page)).scroll, scroll);
+    await closeTimeline(page);
+  }
+}
+
 async function run() {
   const directory = await mkdtemp(join(tmpdir(), 'director-console-e2e-'));
   const env = { ...process.env, TMPDIR: directory };
@@ -927,8 +1081,8 @@ async function run() {
       `--user-data-dir=${join(directory, 'browser-profile')}`];
     if (process.getuid?.() === 0) flags.push('--no-sandbox');
     browser = launch(executable, [...flags, 'about:blank'], browserEnv);
-    const port = await browser.ready(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/, 'stderr', signal);
-    const tabs = await json(`http://127.0.0.1:${port}/json/list`);
+    const browserDebugUrl = await browser.ready(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/\S+)/, 'stderr', signal);
+    const tabs = await json(`http://${new URL(browserDebugUrl).host}/json/list`);
     const tab = tabs.find((entry) => entry.type === 'page');
     assert(tab?.webSocketDebuggerUrl, 'Chrome 没有打开测试标签页');
     page = new BrowserPage(tab.webSocketDebuggerUrl, signal);
@@ -938,12 +1092,14 @@ async function run() {
     await verifyOverviewZoom(page);
     const alternateReference = await verifyPreview(page, media);
     await verifyReview(page, media, alternateReference);
-    await verifyExport(page, directory, media, env);
+    await verifyExport(page, project, directory, media, env);
     await verifyGenerationBatch(page, project);
     await verifyTimelineCrossEdit(page, project);
     await verifyCustomTrack(page, project, media);
     await verifyEditConflict(page, project, media);
     await verifyUnsavedNavigation(page, project, media);
+    await verifyPinnedExport(page, browserDebugUrl, project, directory, media, env);
+    await verifyAdjacentMarkers(page, project);
     const saved = await json(project);
     assert.equal(saved.assets.length, 8);
     assert.deepEqual(page.exceptions, [], '浏览器运行异常');

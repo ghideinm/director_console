@@ -11,7 +11,7 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 use crate::project::{
-    Asset, AssetKind, Attach, Change, CustomTrackEntry, Project, Store, StoreError,
+    Asset, AssetKind, Attach, Change, CustomTrackEntry, Project, Store, StoreError, TakeStatus,
 };
 
 pub const MAX_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
@@ -253,15 +253,62 @@ struct EditShot<'a> {
     file: Option<String>,
 }
 
-pub fn export_selected(store: &Store, id: &str) -> Result<File, StoreError> {
+struct ExportClip<'a> {
+    path: PathBuf,
+    archive_name: String,
+    shot_id: &'a str,
+    version: usize,
+}
+
+impl ExportClip<'_> {
+    fn open(&self) -> Result<File, StoreError> {
+        let unavailable = |reason| {
+            StoreError::Invalid(format!(
+                "镜头 {} 的选用视频 v{:02} {reason}，无法导出",
+                self.shot_id, self.version
+            ))
+        };
+        let file = File::open(&self.path).map_err(|error| {
+            let reason = if error.kind() == io::ErrorKind::NotFound {
+                "文件缺失"
+            } else {
+                "文件无法读取"
+            };
+            unavailable(reason)
+        })?;
+        let metadata = file.metadata().map_err(|_| unavailable("文件无法读取"))?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(unavailable("文件无效或为空"));
+        }
+        Ok(file)
+    }
+}
+
+fn load_export_project(
+    store: &Store,
+    id: &str,
+    expected_revision: Option<u64>,
+) -> Result<(Project, PathBuf), StoreError> {
     let project = store.load(id)?;
+    if let Some(expected) = expected_revision
+        && expected != project.revision
+    {
+        return Err(StoreError::Conflict {
+            expected,
+            actual: project.revision,
+        });
+    }
     let media_dir = store.project_dir(id)?.join("media");
-    let temporary = NamedTempFile::new().context("无法创建导出文件")?;
-    let mut archive = ZipWriter::new(temporary.into_file());
-    let options = SimpleFileOptions::default().large_file(true);
+    Ok((project, media_dir))
+}
+
+fn plan_selected_export<'a>(
+    project: &'a Project,
+    media_dir: &Path,
+) -> Result<(EditManifest<'a>, Vec<ExportClip<'a>>), StoreError> {
     let mut shots = Vec::with_capacity(project.draft.shots.len());
+    let mut clips = Vec::new();
     let mut start = 0;
-    let mut selected_count = 0;
     for (index, shot) in project.draft.shots.iter().enumerate() {
         let mut entry = EditShot {
             shot_id: &shot.id,
@@ -272,38 +319,45 @@ pub fn export_selected(store: &Store, id: &str) -> Result<File, StoreError> {
             video_duration_ms: None,
             file: None,
         };
-        if let Some(take) = shot
-            .takes
-            .iter()
-            .find(|take| Some(&take.id) == shot.selected_take_id.as_ref())
-        {
+        if let Some(selected) = &shot.selected_take_id {
+            let take = shot
+                .takes
+                .iter()
+                .find(|take| &take.id == selected && take.status == TakeStatus::Approved)
+                .ok_or_else(|| {
+                    StoreError::Invalid(format!("镜头 {} 缺少通过审查的选用版本", shot.id))
+                })?;
             let asset = project
                 .assets
                 .iter()
-                .find(|item| item.id == take.asset_id)
-                .context("选中版本缺少素材记录")?;
+                .find(|item| item.id == take.asset_id && item.kind == AssetKind::Video)
+                .ok_or_else(|| {
+                    StoreError::Invalid(format!(
+                        "镜头 {} 的选用视频 v{:02} 缺少素材记录",
+                        shot.id, take.version
+                    ))
+                })?;
             let extension = asset.filename.rsplit_once('.').context("素材缺少扩展名")?.1;
-            let filename = format!(
+            let archive_name = format!(
                 "clips/{:03}-{}-v{:02}.{extension}",
                 index + 1,
                 shot.id,
                 take.version
             );
-            archive
-                .start_file(&filename, options)
-                .context("无法写入剪辑素材")?;
-            let mut file =
-                File::open(media_dir.join(&asset.filename)).context("无法读取剪辑素材")?;
-            io::copy(&mut file, &mut archive).context("无法复制剪辑素材")?;
-            entry.file = Some(filename);
+            entry.file = Some(archive_name.clone());
             entry.selected_version = Some(take.version);
             entry.video_duration_ms = asset.duration_ms;
-            selected_count += 1;
+            clips.push(ExportClip {
+                path: media_dir.join(&asset.filename),
+                archive_name,
+                shot_id: &shot.id,
+                version: take.version,
+            });
         }
         shots.push(entry);
         start += u64::from(shot.duration_frames);
     }
-    if selected_count == 0 {
+    if clips.is_empty() {
         return Err(StoreError::Invalid("请先选用至少一个通过审查的版本".into()));
     }
     let manifest = EditManifest {
@@ -312,6 +366,41 @@ pub fn export_selected(store: &Store, id: &str) -> Result<File, StoreError> {
         revision: project.revision,
         shots,
     };
+    Ok((manifest, clips))
+}
+
+pub fn preflight_export(
+    store: &Store,
+    id: &str,
+    expected_revision: Option<u64>,
+) -> Result<u64, StoreError> {
+    let (project, media_dir) = load_export_project(store, id, expected_revision)?;
+    let (_, clips) = plan_selected_export(&project, &media_dir)?;
+    for clip in clips {
+        clip.open()?;
+    }
+    Ok(project.revision)
+}
+
+pub fn export_selected(
+    store: &Store,
+    id: &str,
+    expected_revision: Option<u64>,
+) -> Result<(File, u64), StoreError> {
+    let (project, media_dir) = load_export_project(store, id, expected_revision)?;
+    let (manifest, clips) = plan_selected_export(&project, &media_dir)?;
+    let temporary = NamedTempFile::new().context("无法创建导出文件")?;
+    let mut archive = ZipWriter::new(temporary.into_file());
+    let options = SimpleFileOptions::default().large_file(true);
+    for clip in clips {
+        let mut file = clip.open()?;
+        archive
+            .start_file(&clip.archive_name, options)
+            .context("无法写入剪辑素材")?;
+        io::copy(&mut file, &mut archive).with_context(|| {
+            format!("无法复制镜头 {} 的视频 v{:02}", clip.shot_id, clip.version)
+        })?;
+    }
     archive
         .start_file("edit-list.json", options)
         .context("无法添加镜序清单")?;
@@ -319,5 +408,5 @@ pub fn export_selected(store: &Store, id: &str) -> Result<File, StoreError> {
     archive.write_all(b"\n").context("无法完成镜序清单")?;
     let mut file = archive.finish().context("无法完成导出")?;
     file.rewind().context("无法读取导出内容")?;
-    Ok(file)
+    Ok((file, project.revision))
 }

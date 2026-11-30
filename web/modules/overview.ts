@@ -63,9 +63,9 @@ function overviewTrack(label: string, content: string, kind: string, target?: Ti
   return `<div class="overview-row overview-${kind}">${header}<div class="overview-track"${kind === 'ruler' ? ' data-timeline-ruler' : ''}>${content}</div></div>`;
 }
 
-function overviewItem(start: number, end: number, total: number, target: TimelineTarget, label: string, content: string, className: string, current = false, css = ''): string {
+function overviewItem(start: number, end: number, total: number, target: TimelineTarget, label: string, content: string, className: string, current = false): string {
   const description = escapeHtml(label);
-  return `<button type="button" class="overview-segment ${className}" style="${trackPosition(start, end, total)}${css}" ${timelineAttributes(target)} aria-current="${current}" aria-label="${description}" title="${description}">${content}</button>`;
+  return `<button type="button" class="overview-segment ${className}" style="${trackPosition(start, end, total)}" ${timelineAttributes(target)} aria-current="${current}" aria-label="${description}" title="${description}">${content}</button>`;
 }
 
 function overviewShot(selectedShotId: string | undefined, { shot, start, end }: TimedShot, total: number, label: string, content: string, className: string, target: TimelineTarget = { kind: 'shot', id: shot.id }): string {
@@ -102,12 +102,9 @@ function overviewCustomTracks(item: Project, timing: TimedShot[], total: number,
   const rows = item.custom_tracks.map((track) => {
     const id = escapeHtml(track.id);
     const name = escapeHtml(track.title);
-    const lanes = new Map<string, number>();
     const markers = track.entries.flatMap((entry) => {
       const part = byShot.get(entry.shot_id);
       if (!part) return [];
-      const lane = lanes.get(entry.shot_id) ?? 0;
-      lanes.set(entry.shot_id, lane + 1);
       const point = entry.offset_frames != null;
       const start = part.start + (entry.offset_frames ?? 0);
       const asset = entry.image_asset_id ? assetById(item, entry.image_asset_id) : undefined;
@@ -117,13 +114,51 @@ function overviewCustomTracks(item: Project, timing: TimedShot[], total: number,
         { kind: 'custom', id: track.id, shotId: entry.shot_id, entryId: entry.id }, label,
         `${art}<span>${escapeHtml(entry.label || (point ? '◆' : entry.shot_id))}</span>`,
         `overview-custom-marker${point ? ' overview-point' : ''}${asset ? ' has-image' : ''}`,
-        selectedShotId === entry.shot_id, `;--entry-lane:${lane}`);
+        selectedShotId === entry.shot_id);
     }).join('');
-    const height = Math.max(1, ...lanes.values()) * 33;
-    return `<div class="overview-row overview-custom" data-track-id="${id}" style="min-height:${height}px"><button type="button" class="overview-label overview-custom-label"
+    return `<div class="overview-row overview-custom" data-track-id="${id}"><button type="button" class="overview-label overview-custom-label"
       ${timelineAttributes({ kind: 'custom', id: track.id })} title="编辑轨道 ${name}">${name}</button><div class="overview-track">${markers}</div></div>`;
   }).join('');
   return `<div role="group" aria-label="自定义轨道" class="overview-custom-tracks">${rows}</div>`;
+}
+
+export function bindOverviewMarkers(root: HTMLElement): (() => void) | undefined {
+  const board = root.querySelector<HTMLElement>('.overview-board');
+  const rows = board && [...board.querySelectorAll<HTMLElement>('.overview-custom')].map((row) => ({
+    row, markers: [...row.querySelectorAll<HTMLElement>('.overview-custom-marker')],
+  }));
+  const axis = rows?.[0]?.row.querySelector('.overview-track');
+  if (!axis || !rows) return;
+  let lastWidth = 0;
+
+  const layout = () => {
+    const width = axis.getBoundingClientRect().width;
+    if (!width || width === lastWidth) return;
+    lastWidth = width;
+    const tracks = rows.map(({ row, markers }) => ({
+      row,
+      items: markers.map((marker) => {
+        const { left, right } = marker.getBoundingClientRect();
+        return { marker, left, right };
+      }).sort((first, second) => first.left - second.left),
+    }));
+    for (const { row, items } of tracks) {
+      const ends: number[] = [];
+      for (const { marker, left, right } of items) {
+        // Pack visible hit rectangles. Frame distance alone cannot distinguish nearby points at fit zoom.
+        const free = ends.findIndex((end) => end + 2 <= left);
+        const lane = free < 0 ? ends.length : free;
+        ends[lane] = right;
+        marker.style.setProperty('--entry-lane', String(lane));
+      }
+      row.style.setProperty('--entry-lanes', String(Math.max(1, ends.length)));
+    }
+  };
+
+  layout();
+  const observer = new ResizeObserver(layout);
+  observer.observe(axis);
+  return () => observer.disconnect();
 }
 
 function overviewAudio(item: Project, timing: TimedShot[], total: number, selectedShotId?: string): string {

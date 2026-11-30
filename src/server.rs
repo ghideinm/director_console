@@ -3,10 +3,10 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Request, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -22,18 +22,21 @@ use crate::project::{
 };
 
 #[derive(Debug)]
-struct ApiError(StatusCode, String);
+enum ApiError {
+    Message(StatusCode, String),
+    RevisionConflict { expected: u64, actual: u64 },
+}
 
 type ApiResult<T> = Result<T, ApiError>;
 
 impl ApiError {
     fn invalid(message: impl Into<String>) -> Self {
-        Self(StatusCode::BAD_REQUEST, message.into())
+        Self::Message(StatusCode::BAD_REQUEST, message.into())
     }
 
     fn internal(error: impl std::fmt::Display) -> Self {
         eprintln!("控制台错误：{error}");
-        Self(
+        Self::Message(
             StatusCode::INTERNAL_SERVER_ERROR,
             "操作失败，请查看服务日志".into(),
         )
@@ -43,8 +46,10 @@ impl ApiError {
 impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
         match error {
-            StoreError::NotFound => Self(StatusCode::NOT_FOUND, error.to_string()),
-            StoreError::Conflict { .. } => Self(StatusCode::CONFLICT, error.to_string()),
+            StoreError::NotFound => Self::Message(StatusCode::NOT_FOUND, error.to_string()),
+            StoreError::Conflict { expected, actual } => {
+                Self::RevisionConflict { expected, actual }
+            }
             StoreError::Invalid(_) => Self::invalid(error.to_string()),
             StoreError::Other(error) => Self::internal(error),
         }
@@ -53,8 +58,34 @@ impl From<StoreError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({ "error": self.1 }))).into_response()
+        match self {
+            Self::Message(status, message) => {
+                (status, Json(json!({ "error": message }))).into_response()
+            }
+            Self::RevisionConflict { expected, actual } => revision_headers(
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": StoreError::Conflict { expected, actual }.to_string(),
+                        "code": "revision_conflict",
+                        "expected_revision": expected,
+                        "actual_revision": actual
+                    })),
+                )
+                    .into_response(),
+                expected,
+                actual,
+            ),
+        }
     }
+}
+
+fn revision_headers(mut response: Response, expected: u64, actual: u64) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert("x-expected-revision", HeaderValue::from(expected));
+    headers.insert("x-current-revision", HeaderValue::from(actual));
+    response
 }
 
 pub async fn serve(store: Store, port: u16) -> anyhow::Result<()> {
@@ -75,7 +106,7 @@ pub async fn serve(store: Store, port: u16) -> anyhow::Result<()> {
         .route_service("/style.css", ServeFile::new(web.join("style.css")))
         .route_service("/app.js", ServeFile::new(web.join("dist/app.js")))
         .nest_service("/modules", ServeDir::new(modules))
-        .layer(middleware::from_fn(no_frontend_cache))
+        .layer(middleware::from_fn(no_store))
         .route("/api/projects", get(list).post(create))
         .route("/api/projects/{id}", get(load))
         .route("/api/projects/{id}/draft", post(generate))
@@ -85,7 +116,12 @@ pub async fn serve(store: Store, port: u16) -> anyhow::Result<()> {
             post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES as usize + 64 * 1024)),
         )
         .route("/api/projects/{id}/media/{asset_id}", get(get_media))
-        .route("/api/projects/{id}/export", get(export))
+        .route(
+            "/api/projects/{id}/export",
+            get(export)
+                .head(check_export)
+                .layer(middleware::from_fn(no_store)),
+        )
         .layer(middleware::from_fn_with_state(local, require_loopback))
         .with_state(store);
     println!("导演控制台已启动 http://127.0.0.1:{port}");
@@ -93,12 +129,11 @@ pub async fn serve(store: Store, port: u16) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn no_frontend_cache(request: Request, next: Next) -> Response {
+async fn no_store(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
@@ -130,7 +165,8 @@ async fn require_loopback(
         .get("sec-fetch-site")
         .is_none_or(|value| value != "cross-site");
     if !host_allowed || !origin_allowed || !fetch_allowed {
-        return ApiError(StatusCode::FORBIDDEN, "请从本机控制台地址访问".into()).into_response();
+        return ApiError::Message(StatusCode::FORBIDDEN, "请从本机控制台地址访问".into())
+            .into_response();
     }
     next.run(request).await
 }
@@ -186,9 +222,10 @@ async fn generate(
         let project =
             crate::generate_draft(&store, &id, revision.expected_revision).map_err(|error| {
                 match error {
-                    StoreError::Other(error) => {
-                        ApiError(StatusCode::BAD_GATEWAY, format!("生成草稿失败。{error:#}"))
-                    }
+                    StoreError::Other(error) => ApiError::Message(
+                        StatusCode::BAD_GATEWAY,
+                        format!("生成草稿失败。{error:#}"),
+                    ),
                     other => other.into(),
                 }
             })?;
@@ -254,7 +291,7 @@ async fn upload(
                 {
                     length += chunk.len() as u64;
                     if length > MAX_UPLOAD_BYTES {
-                        return Err(ApiError(
+                        return Err(ApiError::Message(
                             StatusCode::PAYLOAD_TOO_LARGE,
                             "素材超过 512 MB".into(),
                         ));
@@ -373,20 +410,93 @@ async fn get_media(
     Ok(response.into_response())
 }
 
-async fn export(State(store): State<Store>, Path(id): Path<String>) -> ApiResult<Response> {
-    let file = blocking(move || Ok(media::export_selected(&store, &id)?)).await?;
+#[derive(Deserialize)]
+struct ExportQuery {
+    expected_revision: Option<u64>,
+}
+
+const EXPORT_DISPOSITION: &str = "attachment; filename=\"director-edit.zip\"";
+
+fn export_response(revision: u64) -> axum::http::response::Builder {
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(header::CONTENT_DISPOSITION, EXPORT_DISPOSITION)
+        .header("x-current-revision", HeaderValue::from(revision))
+}
+
+async fn check_export(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Query(query): Query<ExportQuery>,
+) -> ApiResult<Response> {
+    let revision = blocking(move || {
+        Ok(media::preflight_export(
+            &store,
+            &id,
+            query.expected_revision,
+        )?)
+    })
+    .await?;
+    export_response(revision)
+        .body(Body::empty())
+        .map_err(ApiError::internal)
+}
+
+async fn export(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Query(query): Query<ExportQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let result = blocking(move || {
+        Ok(media::export_selected(
+            &store,
+            &id,
+            query.expected_revision,
+        )?)
+    })
+    .await;
+    let (file, revision) = match result {
+        Err(ApiError::RevisionConflict { expected, actual }) if accepts_html(&headers) => {
+            let page = format!(
+                "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><title>项目已更新</title>+                 <h1>项目已更新</h1><p>当前项目修订为 {actual}，导出请求使用修订 {expected}。+                 请重新打开项目并核对选用版本。</p><p><a href=\"/\">返回导演控制台</a></p>"
+            );
+            let response = (StatusCode::CONFLICT, Html(page)).into_response();
+            return Ok(revision_headers(response, expected, actual));
+        }
+        result => result?,
+    };
     let size = file.metadata().map_err(ApiError::internal)?.len();
     let reader = ReaderStream::new(tokio::fs::File::from_std(file));
-    let response = Response::builder()
-        .header(header::CONTENT_TYPE, "application/zip")
+    let response = export_response(revision)
         .header(header::CONTENT_LENGTH, size)
-        .header(
-            header::CONTENT_DISPOSITION,
-            "attachment; filename=\"director-edit.zip\"",
-        )
         .body(Body::from_stream(reader))
         .map_err(ApiError::internal)?;
     Ok(response)
+}
+
+fn accepts_html(headers: &HeaderMap) -> bool {
+    let mut html = 0.0_f32;
+    let mut json = 0.0_f32;
+    for value in headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+    {
+        for item in value.split(',') {
+            let mut parts = item.trim().split(';');
+            let mime = parts.next().unwrap_or_default().trim();
+            let quality = parts
+                .find_map(|part| part.trim().strip_prefix("q="))
+                .map_or(1.0, |value| value.trim().parse().unwrap_or(0.0));
+            if mime.eq_ignore_ascii_case("text/html") {
+                html = html.max(quality);
+            } else if mime.eq_ignore_ascii_case("application/json") {
+                json = json.max(quality);
+            }
+        }
+    }
+    html > 0.0 && html >= json
 }
 
 impl From<std::convert::Infallible> for ApiError {

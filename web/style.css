@@ -69,6 +69,16 @@ small { font-size: 12px; }
 }
 .edit-conflict h2 { color: var(--accent); }
 .edit-conflict p { margin-top: 3px; color: var(--text); }
+.export-conflict {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px 18px;
+  padding: 10px clamp(12px, 2.2vw, 29px);
+  border-bottom: 1px solid #a48050;
+  background: #33291e;
+}
 
 .button {
   display: inline-flex;
@@ -229,6 +239,7 @@ small { font-size: 12px; }
 .overview-handoff.reverse::before { left: auto; right: -2px; }
 .overview-handoff.reverse::after { right: auto; left: -2px; transform: scaleX(-1); }
 .overview-custom-tracks { border-block: 1px solid var(--line-soft); }
+.overview-custom { min-height: calc(var(--entry-lanes, 1) * 33px); }
 .overview-custom .overview-track { overflow: clip; }
 .overview-custom-label { border: 0; border-right: 1px solid var(--line); text-align: left; }
 .overview-custom-label:hover { background: var(--panel); color: var(--accent); }
@@ -245,7 +256,14 @@ small { font-size: 12px; }
 }
 .overview-custom-marker img { width: 31px; height: 24px; flex: 0 0 auto; object-fit: cover; border-radius: 2px; }
 .overview-custom-marker span { overflow: hidden; text-overflow: ellipsis; }
-.overview-custom-marker.overview-point { width: 25px; margin-left: -7px; padding: 0; justify-content: center; border-color: #9c7b49; }
+.overview-custom-marker.overview-point {
+  --point-width: min(25px, 100%);
+  left: clamp(0px, calc(var(--start) - var(--point-width) / 2), calc(100% - var(--point-width)));
+  width: var(--point-width);
+  padding: 0;
+  justify-content: center;
+  border-color: #9c7b49;
+}
 .overview-point img { width: 21px; }
 .overview-point span { display: none; }
 .overview-point:not(.has-image)::before { content: ''; width: 8px; height: 8px; transform: rotate(45deg); background: var(--accent); }
