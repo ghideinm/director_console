@@ -323,6 +323,38 @@ small { font-size: 12px; }
 .sidebar-empty { color: var(--muted); padding: 3px 16px 18px; font-size: 13px; }
 
 .main-panel { min-width: 0; padding: 22px 22px 26px; }
+.edit-checklist {
+  margin-bottom: 15px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--raised);
+  color: var(--secondary);
+  font-size: 13px;
+}
+.edit-checklist strong { color: var(--text); }
+.edit-checklist-flags { color: var(--accent); }
+.edit-checklist :is(summary > span, strong + span) { margin-inline-start: 7px; }
+.edit-checklist > p { margin-top: 8px; }
+.edit-checklist-list { margin: 8px 0 0; padding: 0; list-style: none; max-height: min(38vh, 17rem); overflow-y: auto; }
+.edit-checklist-shot {
+  width: 100%;
+  min-height: 34px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 9px;
+  padding: 6px 8px;
+  border: 0;
+  border-top: 1px solid var(--line-soft);
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+.edit-checklist-shot:hover { background: var(--panel); }
+.edit-checklist-shot:focus-visible { outline-offset: -2px; }
+.edit-checklist-shot strong { overflow-wrap: anywhere; }
+.edit-checklist-issue { font-size: 12px; color: var(--accent); }
 .panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; }
 .panel-heading h2 { min-width: 0; overflow-wrap: anywhere; }
 .heading-detail { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; min-width: 0; }
@@ -348,6 +380,7 @@ small { font-size: 12px; }
 .stage-frame { position: absolute; z-index: 1; top: 12px; left: 12px; color: #fff; background: #11151ad9; padding: 4px 7px; border: 1px solid #4a5059; border-radius: 5px; font: 12px/1.4 "IBM Plex Mono", ui-monospace, monospace; }
 .media-filename { margin-top: 8px; color: var(--muted); text-overflow: ellipsis; overflow: hidden; white-space: nowrap; font-size: 12px; }
 .media-filename:empty { display: none; }
+.review-media { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; }
 
 .transport { display: grid; grid-template-columns: auto minmax(30px, 1fr) auto; align-items: center; gap: 11px; margin-top: 13px; }
 .transport .button { min-width: 72px; }

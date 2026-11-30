@@ -3,6 +3,7 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use axum::body::Body;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -121,6 +122,10 @@ pub async fn serve(store: Store, port: u16) -> anyhow::Result<()> {
             get(export)
                 .head(check_export)
                 .layer(middleware::from_fn(no_store)),
+        )
+        .route(
+            "/api/projects/{id}/export/check",
+            get(export_check).layer(middleware::from_fn(no_store)),
         )
         .layer(middleware::from_fn_with_state(local, require_loopback))
         .with_state(store);
@@ -415,6 +420,14 @@ struct ExportQuery {
     expected_revision: Option<u64>,
 }
 
+type ExportRevision = Result<Query<ExportQuery>, QueryRejection>;
+
+fn expected_export_revision(query: ExportRevision) -> ApiResult<Option<u64>> {
+    query
+        .map(|Query(query)| query.expected_revision)
+        .map_err(|_| ApiError::invalid("导出修订号无效"))
+}
+
 const EXPORT_DISPOSITION: &str = "attachment; filename=\"director-edit.zip\"";
 
 fn export_response(revision: u64) -> axum::http::response::Builder {
@@ -427,52 +440,94 @@ fn export_response(revision: u64) -> axum::http::response::Builder {
 async fn check_export(
     State(store): State<Store>,
     Path(id): Path<String>,
-    Query(query): Query<ExportQuery>,
+    query: ExportRevision,
 ) -> ApiResult<Response> {
-    let revision = blocking(move || {
-        Ok(media::preflight_export(
-            &store,
-            &id,
-            query.expected_revision,
-        )?)
-    })
-    .await?;
+    let revision = preflight_export(store, id, query).await?;
     export_response(revision)
         .body(Body::empty())
         .map_err(ApiError::internal)
 }
 
+async fn export_check(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    query: ExportRevision,
+) -> ApiResult<Response> {
+    let revision = preflight_export(store, id, query).await?;
+    Ok((
+        StatusCode::NO_CONTENT,
+        [("x-current-revision", HeaderValue::from(revision))],
+    )
+        .into_response())
+}
+
+async fn preflight_export(store: Store, id: String, query: ExportRevision) -> ApiResult<u64> {
+    let expected = expected_export_revision(query)?;
+    blocking(move || Ok(media::preflight_export(&store, &id, expected)?)).await
+}
+
 async fn export(
     State(store): State<Store>,
     Path(id): Path<String>,
-    Query(query): Query<ExportQuery>,
+    query: ExportRevision,
     headers: HeaderMap,
-) -> ApiResult<Response> {
-    let result = blocking(move || {
-        Ok(media::export_selected(
-            &store,
-            &id,
-            query.expected_revision,
-        )?)
-    })
-    .await;
-    let (file, revision) = match result {
-        Err(ApiError::RevisionConflict { expected, actual }) if accepts_html(&headers) => {
-            let page = format!(
-                "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><title>项目已更新</title>+                 <h1>项目已更新</h1><p>当前项目修订为 {actual}，导出请求使用修订 {expected}。+                 请重新打开项目并核对选用版本。</p><p><a href=\"/\">返回导演控制台</a></p>"
-            );
-            let response = (StatusCode::CONFLICT, Html(page)).into_response();
-            return Ok(revision_headers(response, expected, actual));
-        }
-        result => result?,
+) -> Response {
+    let result = async {
+        let expected = expected_export_revision(query)?;
+        let (file, revision) =
+            blocking(move || Ok(media::export_selected(&store, &id, expected)?)).await?;
+        let size = file.metadata().map_err(ApiError::internal)?.len();
+        let reader = ReaderStream::new(tokio::fs::File::from_std(file));
+        export_response(revision)
+            .header(header::CONTENT_LENGTH, size)
+            .body(Body::from_stream(reader))
+            .map_err(ApiError::internal)
     };
-    let size = file.metadata().map_err(ApiError::internal)?.len();
-    let reader = ReaderStream::new(tokio::fs::File::from_std(file));
-    let response = export_response(revision)
-        .header(header::CONTENT_LENGTH, size)
-        .body(Body::from_stream(reader))
-        .map_err(ApiError::internal)?;
-    Ok(response)
+    match result.await {
+        Ok(response) => response,
+        Err(error) => {
+            let mut response = if accepts_html(&headers) {
+                export_html_error(error)
+            } else {
+                error.into_response()
+            };
+            response
+                .headers_mut()
+                .insert(header::VARY, HeaderValue::from_static("Accept"));
+            response
+        }
+    }
+}
+
+fn export_html_error(error: ApiError) -> Response {
+    let (status, title, message) = match &error {
+        ApiError::RevisionConflict { expected, actual } => (
+            StatusCode::CONFLICT,
+            "项目已更新",
+            format!(
+                "当前项目修订为 {actual}，导出请求使用修订 {expected}。请重新打开项目并核对选用版本。"
+            ),
+        ),
+        ApiError::Message(status, message) => (*status, "导出选用素材失败", escape_html(message)),
+    };
+    let page = format!(
+        "<!doctype html>
+         <html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>{title}</title></head>
+         <body><h1>{title}</h1><p>{message}</p><p><a href=\"/\">返回导演控制台</a></p></body></html>"
+    );
+    let response = (status, Html(page)).into_response();
+    if let ApiError::RevisionConflict { expected, actual } = error {
+        return revision_headers(response, expected, actual);
+    }
+    response
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn accepts_html(headers: &HeaderMap) -> bool {

@@ -1,6 +1,6 @@
 import { assetById, latestTake, mediaUrl, referenceImage, selectedTake } from './project.js';
 import type { Asset, Change, Project, Shot, Take } from './project.js';
-import { escapeHtml, noShots, stagePlaceholder, statusClass, statuses, takeCode, timecode } from './view.js';
+import { escapeHtml, noShots, stagePlaceholder, statusClass, statuses, takeCode, timecode, videoTiming } from './view.js';
 
 export function videoPlayer(item: Project, shot: Shot, take: Take, asset: Asset, art?: Asset, id = 'review-video'): string {
   return `<video id="${escapeHtml(id)}" controls preload="metadata" playsinline data-asset="${escapeHtml(asset.id)}" src="${escapeHtml(mediaUrl(item, asset.id))}" ${art ? `poster="${escapeHtml(mediaUrl(item, art.id))}"` : ''} aria-label="${escapeHtml(shot.title)} ${takeCode(take)}"></video>`;
@@ -24,12 +24,13 @@ export function reviewView(item: Project, shot: Shot | undefined, take: Take | u
   if (!shot) return noShots('先创建分镜，再把视频导入对应镜头。');
   const asset = take ? assetById(item, take.asset_id) : undefined;
   const art = referenceImage(item, shot);
-  return `<div class="panel-heading editor-bar"><div class="heading-detail"><span class="shot-code">${escapeHtml(shot.id)}</span><h1>${escapeHtml(shot.title)}</h1>${reviewVersionInfo(shot, take)}</div>
+  const timing = asset ? videoTiming(shot, item.fps, asset.duration_ms) : undefined;
+  return `<div class="panel-heading editor-bar"><div class="heading-detail"><span class="shot-code">${escapeHtml(shot.id)}</span><h1 id="review-shot-title" tabindex="-1">${escapeHtml(shot.title)}</h1>${reviewVersionInfo(shot, take)}</div>
     <button type="button" class="button ${asset ? '' : 'button-primary'}" data-action="upload" data-kind="video">导入视频版本</button></div>
     <div class="stage">${take && asset
       ? videoPlayer(item, shot, take, asset, art)
-      : stagePlaceholder('等待分镜视频', '导入这一镜的 MP4 开始审查')}</div>
-    ${asset ? `<p class="media-filename">${escapeHtml(asset.name)}${asset.duration_ms ? ` · ${timecode(asset.duration_ms, true)}` : ''}</p>` : ''}`;
+      : stagePlaceholder('等待分镜视频', '导入这一镜的 MP4 或 WebM 开始审查')}</div>
+    ${asset && timing ? `<div class="review-media"><p class="media-filename">${escapeHtml(asset.name)}</p><p class="meta">${timing.text}${timing.difference ? ` · <strong class="edit-checklist-issue">${timing.difference}</strong>` : ''}</p></div>` : ''}`;
 }
 
 export function reviewPanel(item: Project, shot: Shot, take: Take | undefined): string {

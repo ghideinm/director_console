@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,6 +35,7 @@ async function generateMedia(directory, env) {
     audio: join(directory, 'preview.wav'),
     firstVideo: join(directory, 'S01-v01.mp4'),
     secondVideo: join(directory, 'S01-v02.mp4'),
+    roundedVideo: join(directory, 'S03-v01.mp4'),
   };
   const generate = (...args) => exec('ffmpeg', ['-v', 'error', '-nostdin', ...args], {
     env, signal, timeout: 12_000,
@@ -43,8 +44,8 @@ async function generateMedia(directory, env) {
     await generate('-f', 'lavfi', '-i', `color=c=${color}:s=160x90`, '-frames:v', '1', '-threads', '1', output);
   }
   await generate('-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2.5', paths.audio);
-  for (const [color, output] of [['blue', paths.firstVideo], ['green', paths.secondVideo]]) {
-    await generate('-f', 'lavfi', '-i', `color=c=${color}:s=160x90:r=24:d=1.5`,
+  for (const [color, output, frames] of [['blue', paths.firstVideo, 36], ['green', paths.secondVideo, 36], ['blue', paths.roundedVideo, 37]]) {
+    await generate('-f', 'lavfi', '-i', `color=c=${color}:s=160x90:r=24`, '-frames:v', String(frames),
       '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads', '1', '-movflags', '+faststart', output);
   }
   return paths;
@@ -410,7 +411,14 @@ async function verifyReview(page, project, media, alternateReference) {
   await openGalleryReference(page, '#inspector', 1);
   assert.equal(await dialogReference(page, '2 / 2'), alternateReference);
   await closeReference(page);
+  await page.evaluate(`document.addEventListener('click', function filePicker(event) {
+    if (!(event.target instanceof HTMLInputElement) || event.target.type !== 'file') return;
+    window.e2eVideoAccept = event.target.accept.split(',').map((value) => value.trim());
+    document.removeEventListener('click', filePicker, true);
+  }, true)`);
   await page.upload('video', media.firstVideo);
+  const formats = await page.evaluate('window.e2eVideoAccept');
+  assert(formats.includes('video/mp4') && formats.includes('video/webm'), '视频选择器开放 MP4 和 WebM');
   await page.until(`document.querySelector('#review-video')?.readyState >= 2`, '播放 v01');
   await page.evaluate(`document.querySelector('#review-video').play()`);
   await page.until(`document.querySelector('#review-video')?.currentTime > 0.1`, 'v01 播放时间前进');
@@ -460,7 +468,10 @@ async function readExport(downloads, env) {
   const extract = async (entry) => (await exec('unzip', ['-p', archive, entry], {
     env, signal, timeout: 10_000, encoding: 'buffer',
   })).stdout;
-  return { manifest: JSON.parse(await extract('edit-list.json')), extract };
+  const list = async () => (await exec('unzip', ['-Z1', archive], {
+    env, signal, timeout: 10_000,
+  })).stdout.trim().split('\n');
+  return { manifest: JSON.parse(await extract('edit-list.json')), extract, list };
 }
 
 async function verifyExport(page, project, directory, media, env) {
@@ -496,7 +507,13 @@ async function verifyPinnedExport(page, browserDebugUrl, project, directory, med
   const pinned = (revision, method) => fetch(`${project}/export?expected_revision=${revision}`, {
     method, signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
   });
+  const check = (revision) => fetch(`${project}/export/check?expected_revision=${revision}`, {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+  });
   assert.equal((await pinned(before.revision, 'HEAD')).status, 200);
+  const currentCheck = await check(before.revision);
+  assert.equal(currentCheck.status, 204);
+  assert.equal(currentCheck.headers.get('x-current-revision'), String(before.revision));
   const editElsewhere = (expected_revision, change) => json(`${project}/changes`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expected_revision, change }),
   });
@@ -516,15 +533,19 @@ async function verifyPinnedExport(page, browserDebugUrl, project, directory, med
   assert.equal(staleGet.status, 409);
   assert.equal(staleGet.headers.get('content-disposition'), null);
   assert.equal(typeof (await staleGet.json()).error, 'string');
+  const staleCheck = await check(before.revision);
+  assert.equal(staleCheck.status, 409);
+  assert.equal(staleCheck.headers.get('x-current-revision'), String(latest.revision));
+  assert.equal((await staleCheck.json()).code, 'revision_conflict');
 
   const checkedRevisions = [];
   const downloadedRevisions = [];
   const exportPath = new URL(`${project}/export`).pathname;
-  const observeHead = ({ data }) => {
+  const observeCheck = ({ data }) => {
     const { method, params } = JSON.parse(data);
-    if (method === 'Network.requestWillBeSent' && params.request.method === 'HEAD') {
+    if (method === 'Network.requestWillBeSent' && params.request.method === 'GET') {
       const url = new URL(params.request.url);
-      if (url.pathname === exportPath) checkedRevisions.push(url.searchParams.get('expected_revision'));
+      if (url.pathname === `${exportPath}/check`) checkedRevisions.push(url.searchParams.get('expected_revision'));
     }
   };
   const observeDownload = ({ data }) => {
@@ -535,7 +556,7 @@ async function verifyPinnedExport(page, browserDebugUrl, project, directory, med
     }
   };
   await page.send('Network.enable');
-  page.socket.addEventListener('message', observeHead);
+  page.socket.addEventListener('message', observeCheck);
   const browser = new BrowserPage(browserDebugUrl, signal);
   try {
     // Chromium reports the new-tab attachment on the browser target.
@@ -568,9 +589,132 @@ async function verifyPinnedExport(page, browserDebugUrl, project, directory, med
     assert.deepEqual(await extract(manifest.shots[1].file), await readFile(media.firstVideo));
   } finally {
     browser.close();
-    page.socket.removeEventListener('message', observeHead);
+    page.socket.removeEventListener('message', observeCheck);
     await page.send('Network.disable');
   }
+}
+
+async function seedReviewReadiness(page, base, media) {
+  const project = await createProject(page, base, '.app-header [data-action="new-project"]', '交剪前检查');
+  let item = await json(project);
+  const change = async (change) => {
+    item = await json(`${project}/changes`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expected_revision: item.revision, change }) });
+  };
+  const cases = [
+    { id: 'S01', title: '短一帧的选用镜头', frames: 37, video: media.firstVideo, status: 'approved', duration: 1500 },
+    { id: 'S02', title: '长于计划的选用镜头', frames: 24, video: media.secondVideo, status: 'approved', duration: 1500 },
+    { id: 'S03', title: '按计划时长通过', frames: 37, video: media.roundedVideo, status: 'approved', duration: 1542 },
+    { id: 'S04', title: '没有导入视频', frames: 36 },
+    { id: 'S05', title: '等待审查的镜头', frames: 36, video: media.firstVideo, status: 'pending' },
+    { id: 'S06', title: '需要返工的镜头', frames: 36, video: media.secondVideo, status: 'changes_requested' },
+    { id: 'S07', title: '通过但未选用的镜头', frames: 36, video: media.firstVideo, status: 'approved' },
+  ];
+  await change({ type: 'set_draft', draft: { ...draft, shots: cases.map(({ id, title, frames }) => ({
+    ...shotFixture(id, title), duration_frames: frames,
+  })) } });
+  for (const shot of cases.filter(({ video }) => video)) {
+    const data = new FormData();
+    data.set('file', new Blob([await readFile(shot.video)]), basename(shot.video));
+    data.set('kind', 'video');
+    data.set('shot_id', shot.id);
+    data.set('expected_revision', String(item.revision));
+    const imported = await json(`${project}/assets`, { method: 'POST', body: data });
+    item = imported.project;
+    const { id: takeId } = item.draft.shots.find(({ id }) => id === shot.id).takes[0];
+    if (shot.status !== 'pending') await change({ type: 'set_take_status', shot_id: shot.id, take_id: takeId, status: shot.status });
+    if (shot.duration) await change({ type: 'select_take', shot_id: shot.id, take_id: takeId });
+  }
+  return { project, item, cases };
+}
+
+async function verifyReviewReadiness(page, base, directory, media, env) {
+  const { project, item, cases } = await seedReviewReadiness(page, base, media);
+  const readiness = '.edit-checklist';
+  const exportSelected = '[data-action="export-selected"]';
+  const downloads = join(directory, 'readiness-downloads');
+  await mkdir(downloads);
+  await page.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
+  await page.send('Page.reload');
+  await page.until(`document.querySelector('.overview-clip[data-id="S07"]')`, '载入完整的交剪检查项目');
+  await page.click('[data-action="tab"][data-tab="review"]');
+  await page.until(`document.querySelector(${JSON.stringify(readiness)})`, '审查页显示交剪清单');
+  const text = (selector) => page.evaluate(`document.querySelector(${JSON.stringify(selector)}).textContent.trim()`);
+  const row = (id, kind = 'gap') => `${readiness} button[data-action="shot"][data-id="${id}"][data-export-shot="${id}"][data-export-issue="${kind}"]`;
+  const summary = await text(`${readiness} summary`);
+  assert.match(summary, /已选用 3 \/ 7 镜/);
+  assert.match(summary, /4 镜未选用/);
+  assert.match(summary, /2 镜时长有差异/);
+  assert.equal(await text(exportSelected), '下载 3 / 7 镜 ZIP');
+  await page.click(`${readiness} summary`);
+  assert.equal(await page.evaluate(`document.querySelector('${readiness}').open`), true);
+  for (const [id, reason] of [['S04', '未导入视频'], ['S05', '待审'], ['S06', '返工'], ['S07', '已通过 · 未选用']]) {
+    assert((await text(row(id))).includes(reason), `指出 ${id} 的缺片原因`);
+  }
+  assert.match(await text(row('S01', 'timing')), /选用 v01 · 偏短 · 计划 00:01\.542 · 实际 00:01\.500/);
+  assert.match(await text(row('S02', 'timing')), /选用 v01 · 偏长 · 计划 00:01\.000 · 实际 00:01\.500/);
+  assert.equal(await page.evaluate(`Boolean(document.querySelector('${readiness} [data-export-shot="S03"]'))`), false, '只有小数毫秒舍入误差时不报时长差异');
+
+  const gap = row('S07');
+  const currentShot = '.shot-item[aria-current="true"]';
+  const comment = '进度检查时留下的草稿意见';
+  await page.click('.shot-item[data-id="S01"]');
+  await page.evaluate(`(() => {
+    const input = document.querySelector('form[data-form="comment"] textarea');
+    input.value = ${JSON.stringify(comment)};
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  assert.equal(await browserConfirmation(page, gap, false), true, '跳到缺片镜头前沿用审查草稿保护');
+  assert.equal(await page.evaluate(`document.querySelector(${JSON.stringify(currentShot)}).dataset.id`), 'S01');
+  assert.equal(await page.evaluate(`document.querySelector('form[data-form="comment"] textarea').value`), comment);
+  assert.equal(await browserConfirmation(page, gap), true);
+  await page.until(`document.querySelector(${JSON.stringify(currentShot)})?.dataset.id === 'S07'
+    && document.querySelector('[data-action="select-take"]:not(:disabled)')`, '跳到缺片镜头对应的通过未选版本');
+
+  const first = item.draft.shots[0];
+  const asset = item.assets.find(({ id }) => id === first.takes[0].asset_id);
+  const selectedFile = join(directory, 'projects', item.id, 'media', asset.filename);
+  const missingFile = `${selectedFile}.temporarily-missing`;
+  const check = `${project}/export/check?expected_revision=${item.revision}`;
+  const missingError = /S01.+v01.+文件缺失/s;
+  await rename(selectedFile, missingFile);
+  try {
+    const invalid = await fetch(check, { signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) });
+    assert.equal(invalid.status, 400);
+    assert.match((await invalid.json()).error, missingError);
+    const failedDownload = await fetch(`${project}/export?expected_revision=${item.revision}`, {
+      headers: { Accept: 'text/html' }, signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    });
+    assert.equal(failedDownload.status, 400);
+    assert.match(failedDownload.headers.get('content-type'), /text\/html/);
+    assert.match(await failedDownload.text(), missingError);
+    await page.click(exportSelected);
+    const error = await page.until(`!document.querySelector('#work-status').textContent
+      && document.querySelector('#notifications .error')?.textContent.trim()`, '交剪失败时显示具体文件问题');
+    assert.match(error, missingError);
+    assert.deepEqual(await readdir(downloads), [], '缺少选用素材时没有生成 ZIP');
+    assert.equal(await page.evaluate(`document.querySelector(${JSON.stringify(currentShot)}).dataset.id`), 'S07');
+  } finally {
+    await rename(missingFile, selectedFile);
+  }
+
+  await page.click(exportSelected);
+  const { manifest, extract, list } = await readExport(downloads, env);
+  assert.equal(manifest.revision, item.revision);
+  assert.equal(manifest.fps, 24);
+  let start = 0;
+  const expected = cases.map(({ id, frames, duration }) => {
+    const values = [id, start, frames, duration ? 1 : null, duration ?? null];
+    start += frames;
+    return values;
+  });
+  assert.deepEqual(manifest.shots.map((shot) => [shot.shot_id, shot.planned_start_frame, shot.planned_duration_frames,
+    shot.selected_version, shot.video_duration_ms]), expected);
+  for (const [index, { file }] of manifest.shots.entries()) {
+    if (cases[index].duration) assert.deepEqual(await extract(file), await readFile(cases[index].video));
+    else assert.equal(file, null, '部分交剪保留空素材位置');
+  }
+  assert.deepEqual(await list(), [...manifest.shots.flatMap(({ file }) => file ? [file] : []), 'edit-list.json']);
 }
 
 const batchForm = 'form[data-form="generation-batch"]';
@@ -1519,6 +1663,7 @@ async function run() {
     assert.equal(saved.assets.length, 8);
     await verifyEmptyPlanning(page, base);
     await verifyPreviewAudioWindow(page, base, media);
+    await verifyReviewReadiness(page, base, directory, media, env);
     assert.deepEqual(page.exceptions, [], '浏览器运行异常');
   } finally {
     try {

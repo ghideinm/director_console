@@ -1,7 +1,7 @@
 import { bindCustomTrackEditor } from './modules/custom-tracks.js';
 import { canRetryMarkerImage, rebaseChange, unchangedShot } from './modules/edit-conflict.js';
 import { EditorDrafts } from './modules/editor-drafts.js';
-import { checkSelectedExport, downloadSelectedExport } from './modules/export.js';
+import { checkSelectedExport, downloadSelectedExport, exportChecklist, planExport } from './modules/export.js';
 import { bindGenerationEditor, generationView, readGenerationBatch } from './modules/generation.js';
 import { bindOverviewMarkers, overviewView, zoomOverview } from './modules/overview.js';
 import { showOverviewPosition } from './modules/overview-position.js';
@@ -26,7 +26,7 @@ const projectDialog = document.querySelector<HTMLDialogElement>('#project-dialog
 const createProjectForm = document.querySelector<HTMLFormElement>('#create-project')!;
 const drafts = new EditorDrafts();
 const tabs: Record<Tab, string> = { overview: '总览', draft: '剧情与分镜', generation: '生成批次', preview: '有声预演', review: '视频审查' };
-const uploadAccept: Record<AssetKind, string> = { image: 'image/*', audio: 'audio/*', video: 'video/mp4,.mp4' };
+const uploadAccept: Record<AssetKind, string> = { image: 'image/*', audio: 'audio/*', video: 'video/mp4,video/webm,.mp4,.webm' };
 
 let projects: ProjectSummary[] = [];
 let project: Project | null = null;
@@ -298,14 +298,13 @@ function seekOverview(frame: number, reveal = false): boolean {
   return paintOverviewPosition(frame, reveal);
 }
 
-function projectBar(): string {
+function projectBar(plan?: ReturnType<typeof planExport>): string {
   const tabButtons = Object.entries(tabs).map(([id, name]) =>
     `<button type="button" class="tab" data-action="tab" data-tab="${id}" ${tab === id ? 'aria-current="page"' : ''}>${name}</button>`).join('');
-  const hasSelection = shots().some((shot) => shot.selected_take_id);
   const action = tab === 'draft' && !hasDraft()
     ? '<button class="button button-primary" type="button" data-action="generate-draft">生成整套草稿</button>'
-    : tab === 'review' && hasSelection
-      ? `<button class="button button-primary" type="button" data-action="export-selected" data-revision="${project!.revision}">导出选用素材</button>`
+    : plan?.selected
+      ? `<button class="button button-primary" type="button" data-action="export-selected" data-revision="${project!.revision}">下载 ${plan.selected}${plan.selected < plan.total ? ` / ${plan.total}` : ''} 镜 ZIP</button>`
       : '';
   const back = timelineReturn && tab !== 'overview' ? '<button type="button" class="button" data-action="timeline-return">返回总览定位</button>' : '';
   const cancel = tab !== 'overview' ? '<button type="button" class="button" data-action="editor-cancel" hidden>取消本页修改</button>' : '';
@@ -520,10 +519,11 @@ function render(): void {
     bindGenerationEditor(app, project);
   } else {
     const shot = activeShot();
+    const plan = tab === 'review' ? planExport(project) : undefined;
     const panel = tab === 'draft' ? draftView()
       : tab === 'preview' ? previewView(project, shot)
       : reviewView(project, shot, activeTake(shot));
-    app.innerHTML = `${projectBar()}<div class="workspace" data-view="${escapeHtml(`${project.id}/${tab}/${selectedShotId}`)}">${shotList()}<main class="main-panel">${panel}</main><aside class="inspector" id="inspector" aria-label="镜头属性">${inspectorBody()}</aside></div>`;
+    app.innerHTML = `${projectBar(plan)}<div class="workspace" data-view="${escapeHtml(`${project.id}/${tab}/${selectedShotId}`)}">${shotList()}<main class="main-panel">${plan ? exportChecklist(plan) : ''}${panel}</main><aside class="inspector" id="inspector" aria-label="镜头属性">${inspectorBody()}</aside></div>`;
   }
   for (const entry of app.querySelectorAll<HTMLDetailsElement>('details[data-group]')) {
     entry.open = groups.includes(entry.dataset.group);
@@ -924,7 +924,10 @@ document.addEventListener('click', (event) => {
           openTimeline({ kind: 'shot', id }, button);
           break;
         }
-        if (selection(id) && tab === 'overview') app.querySelector<HTMLElement>('.overview-clip[aria-current=true]')?.focus({ preventScroll: true });
+        if (selection(id)) {
+          if (tab === 'overview') app.querySelector<HTMLElement>('.overview-clip[aria-current=true]')?.focus({ preventScroll: true });
+          if (button.hasAttribute('data-export-shot')) app.querySelector<HTMLElement>('#review-shot-title')?.focus();
+        }
       }
       break;
     case 'overview-zoom-in': overviewZoom = zoomOverview(app, overviewZoom, overviewZoom + 1); break;

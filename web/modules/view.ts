@@ -18,6 +18,16 @@ export function frameSeconds(frames: number, fps: number): string {
   return (frames / fps).toFixed(2).replace(/\.?0+$/, '');
 }
 
+export function videoTiming(shot: Shot, fps: number, actualMs: number | null): { text: string; difference: string } {
+  const frameMs = 1000 / fps;
+  const plannedMs = shot.duration_frames * frameMs;
+  const delta = actualMs === null ? 0 : actualMs - plannedMs;
+  // Import records duration to the nearest millisecond.
+  const difference = Math.abs(delta) >= frameMs - 1 ? (delta < 0 ? '偏短' : '偏长') : '';
+  const actual = actualMs === null ? '未知' : timecode(actualMs, true);
+  return { text: `计划 ${timecode(Math.round(plannedMs), true)} · 实际 ${actual}`, difference };
+}
+
 export function takeCode(take: Take): string { return `v${String(take.version).padStart(2, '0')}`; }
 
 export function statusClass(status: TakeStatus): string { return status === 'changes_requested' ? 'revise' : status; }
