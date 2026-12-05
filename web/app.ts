@@ -30,6 +30,8 @@ const state = {
   zoom: 0,
   frame: null as number | null,
   scroll: 0,
+  sidebarScroll: 0,
+  reviewShotId: null as string | null,
   /** Revision waiting to be shown while a review note is being written. */
   pending: null as number | null,
   busy: false,
@@ -106,6 +108,8 @@ function render(): void {
   releaseReview = undefined;
   const viewport = app.querySelector<HTMLElement>('.overview-viewport');
   if (viewport) state.scroll = viewport.scrollLeft;
+  const sidebarEl = app.querySelector<HTMLElement>('.shot-sidebar');
+  if (sidebarEl) state.sidebarScroll = sidebarEl.scrollTop;
 
   picker.innerHTML = state.projects.length
     ? html`<select id="project-select" aria-label="切换项目">${state.projects.map((item) =>
@@ -130,7 +134,9 @@ function render(): void {
     const preview = app.querySelector<HTMLVideoElement>('.overview-detail video[data-start-frame]');
     if (preview) void seekFrame(preview, Number(preview.dataset.startFrame)).catch(() => undefined);
   } else {
-    app.innerHTML = html`${tabs}${reviewView(project, state.batchId, state.takeId)}`.value;
+    app.innerHTML = html`${tabs}${reviewView(project, state.batchId, state.takeId, state.reviewShotId)}`.value;
+    const nextSidebar = app.querySelector<HTMLElement>('.shot-sidebar');
+    if (nextSidebar) nextSidebar.scrollTop = state.sidebarScroll;
     state.batchId = app.querySelector<HTMLElement>('.workspace')?.dataset.batch ?? null;
     const same = previous && currentVideo()?.dataset.takeId === previous.take;
     releaseReview = bindReview(notify, same ? previous.time : undefined);
@@ -222,16 +228,21 @@ const actions: Record<string, (element: HTMLElement) => void> = {
   'zoom-fit': () => { state.zoom = zoomOverview(app, state.zoom, 0); },
   'review-shot': (element) => {
     const project = state.project!;
-    const batch = batchOf(project, element.dataset.id ?? '');
+    const sid = element.dataset.id ?? '';
+    const batch = batchOf(project, sid);
     if (!batch) return;
-    Object.assign(state, { view: 'review', batchId: batch.id, takeId: null });
+    Object.assign(state, { view: 'review', batchId: batch.id, takeId: null, reviewShotId: sid });
     render();
     const video = currentVideo();
-    const { from } = batchWindow(project, batch, element.dataset.id!);
+    const { from } = batchWindow(project, batch, sid);
     if (video) void seekFrame(video, from).catch(() => undefined);
   },
+  'review-loose-shot': (element) => {
+    Object.assign(state, { view: 'review', batchId: null, takeId: null, reviewShotId: element.dataset.id ?? null });
+    render();
+  },
   'review-batch': (element) => {
-    Object.assign(state, { view: 'review', batchId: element.dataset.id ?? null, takeId: element.dataset.take ?? null });
+    Object.assign(state, { view: 'review', batchId: element.dataset.id ?? null, takeId: element.dataset.take ?? null, reviewShotId: null });
     render();
   },
   take: (element) => {

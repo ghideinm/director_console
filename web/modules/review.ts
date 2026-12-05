@@ -2,30 +2,90 @@
 
 import { Html, html, stagePlaceholder, timecode } from './html.js';
 import {
-  assetById, batchById, batchReady, batchTone, latestTake, mediaUrl, segmentRanges, selectedTake, shotReferences,
-  statusClass, statuses, takeCode,
+  assetById, batchById, batchOf, batchReady, batchTone, computeBatchRails, entriesCovering, latestTake, mediaUrl,
+  segmentRanges, selectedTake, shotReferences, statusClass, statuses, takeCode,
 } from './model.js';
-import type { Batch, Project, ReviewRegion, Take } from './model.js';
+import type { Batch, Project, ReviewRegion, Shot, Take } from './model.js';
 import { bindReviewFrames, frameAt, frameSeconds, loadFrames } from './review-frames.js';
 import { bindReviewRegion, readReviewMark, showReviewRegion } from './review-region.js';
+import { transitionSpec } from './transitions.js';
 
 export type ReviewAction =
   | { type: 'set_take_status'; batch_id: string; take_id: string; status: Take['status'] }
   | { type: 'select_take'; batch_id: string; take_id: string | null }
   | { type: 'add_comment'; batch_id: string; take_id: string; at_ms: number; text: string; region?: ReviewRegion };
 
-function sidebar(project: Project, current?: Batch): Html {
-  const batched = new Set(project.batches.flatMap((batch) => batch.segments.map((segment) => segment.shot_id)));
-  const loose = project.draft.shots.filter((shot) => !batched.has(shot.id));
-  return html`<aside class="shot-sidebar"><div class="sidebar-toolbar"><h2>生成批次</h2><span class="shot-count">${project.batches.length} 批</span></div>
-    <div class="scene-groups">${project.batches.map((batch) => {
-      const take = selectedTake(batch) ?? latestTake(batch);
-      return html`<section class="scene-group"><div class="shot-item-wrap"><button class="shot-item" type="button" data-action="review-batch" data-id="${batch.id}" aria-current="${batch.id === current?.id}">
-        <span class="shot-code batch-tone-${batchTone(batch.id)}">${batch.id}</span>
-        <span class="shot-item-text"><strong>${batch.title}</strong><small class="meta">${batch.segments.map((segment) => segment.shot_id).join(' → ')}${batch.after ? ` · 接 ${batch.after}` : ''}</small></span>
-        <span class="shot-status" data-status="${take ? statusClass(take.status) : 'missing'}" title="${take ? `${takeCode(take)} ${statuses[take.status]}` : '尚无视频'}"></span></button></div></section>`;
-    })}</div>
-    ${loose.length > 0 && html`<p class="sidebar-empty">${loose.length} 个镜头尚未分批：${loose.map((shot) => shot.id).join('、')}</p>`}</aside>`;
+function sidebar(project: Project, currentBatch?: Batch, currentShotId?: string | null): Html {
+  const allShots = project.draft.shots;
+  const indexById = new Map(allShots.map((s, i) => [s.id, i]));
+  const rails = computeBatchRails(project);
+  const sortedBatches = [...project.batches].sort((a, b) =>
+    a.id.localeCompare(b.id, undefined, { numeric: true, sensitivity: 'base' }),
+  );
+  const activeBatchId = currentBatch?.id ?? null;
+
+  const batchStrip = sortedBatches.length > 0 && html`<div class="sidebar-batch-strip" role="group" aria-label="生成批次快速定位">${sortedBatches.map((batch) =>
+    html`<button type="button" class="shot-batch-pill batch-tone-${batchTone(batch.id)}${batch.id === activeBatchId ? ' is-active' : ''}" data-action="review-batch" data-id="${batch.id}" title="${batch.id} · ${batch.segments.map((s) => s.shot_id).join(' → ')}">${batch.id} <span class="batch-count">${batch.segments.length}</span></button>`)}</div>`;
+
+  const scenes = project.draft.scenes;
+  const shotsByScene = new Map<string, Shot[]>();
+  for (const shot of allShots) {
+    const list = shotsByScene.get(shot.scene_id) ?? [];
+    list.push(shot);
+    shotsByScene.set(shot.scene_id, list);
+  }
+
+  const groups = scenes.map((scene, sceneIdx) => {
+    const sceneShots = shotsByScene.get(scene.id) ?? [];
+    if (!sceneShots.length) return '';
+    return html`<section class="scene-group"><div class="scene-label"><span class="meta">${String(sceneIdx + 1).padStart(2, '0')}</span><span title="${scene.title}">${scene.title}</span></div><div class="shot-group">${sceneShots.map((shot) => {
+      const idx = indexById.get(shot.id) ?? 0;
+      const batch = batchOf(project, shot.id);
+      const take = batch ? (selectedTake(batch) ?? latestTake(batch)) : undefined;
+      const tone = batch ? batchTone(batch.id) : null;
+      const cells = rails.byShotIndex.get(idx) ?? [];
+      const cellByLane = new Map(cells.map((c) => [c.lane, c]));
+      const isSelected = currentShotId ? shot.id === currentShotId : (!!batch && batch.id === activeBatchId);
+
+      // Between-shot transition connector card (read-only, shared with Overview)
+      let connector: Html | '' = '';
+      if (idx > 0) {
+        const prevShot = allShots[idx - 1]!;
+        const tr = shot.transition_in;
+        const spec = transitionSpec(tr?.kind);
+        const isCustom = !!tr && tr.kind !== 'cut';
+        const durText = tr?.duration_frames ? ` ${tr.duration_frames}帧` : '';
+        const prevCells = new Map((rails.byShotIndex.get(idx - 1) ?? []).map((c) => [c.lane, c]));
+        const bridge = rails.laneCount > 0 && html`<div class="shot-rail-gutter" style="--rail-lanes:${rails.laneCount}" aria-hidden="true">${Array.from({ length: rails.laneCount }, (_, l) => {
+          const cur = cellByLane.get(l);
+          const prev = prevCells.get(l);
+          if (!cur || !prev || cur.batchId !== prev.batchId) return html`<span class="rail-lane"></span>`;
+          const kind = (cur.kind === 'pass' || prev.kind === 'pass') ? 'pass' : 'mid-line';
+          return html`<span class="rail-lane rail-tone-${cur.tone} rail-${kind}${cur.batchId === activeBatchId ? ' is-rail-highlighted' : ''}"></span>`;
+        })}</div>`;
+        connector = html`<div class="shot-transition-connector">${bridge}<span class="review-transition-card tone-${spec.tone}${isCustom ? ' is-custom' : ''}" title="${prevShot.id} → ${shot.id}：${spec.name}${durText}${tr?.note ? ` · ${tr.note}` : ''}"><span class="transition-glyph tone-${spec.tone}">${spec.badge}</span><span class="review-transition-name">${spec.name}${durText}</span></span></div>`;
+      }
+
+      const gutter = rails.laneCount > 0 && html`<div class="shot-rail-gutter" style="--rail-lanes:${rails.laneCount}" aria-hidden="true">${Array.from({ length: rails.laneCount }, (_, l) => {
+        const cell = cellByLane.get(l);
+        if (!cell) return html`<span class="rail-lane"></span>`;
+        return html`<span class="rail-lane rail-tone-${cell.tone} rail-${cell.kind}${cell.batchId === activeBatchId ? ' is-rail-highlighted' : ''}" title="${cell.batchId}"></span>`;
+      })}</div>`;
+
+      const rowClass = `shot-rail-row ${batch && tone !== null ? `is-mounted batch-side-${tone}` : 'is-standalone'}`;
+      const sec = (shot.duration_frames / project.fps).toFixed(2).replace(/\.?0+$/, '');
+      const statusTitle = take ? `${batch!.id} · ${takeCode(take)} ${statuses[take.status]}` : batch ? `${batch.id} · 尚无视频` : '尚未分批';
+
+      return html`${connector}<div class="${rowClass}">${gutter}<div class="shot-item-wrap"><button class="shot-item" type="button" data-action="${batch ? 'review-shot' : 'review-loose-shot'}" data-id="${shot.id}" aria-current="${isSelected}">
+        <span class="shot-code">${shot.id}</span>
+        <span class="shot-item-text"><strong>${shot.title}</strong><small class="meta">${sec} 秒${batch && tone !== null && html`<span class="shot-inline-batch batch-tone-${tone}">${batch.id}</span>`}</small></span>
+        <span class="shot-status" data-status="${take ? statusClass(take.status) : 'missing'}" title="${statusTitle}"></span></button></div></div>`;
+    })}</div></section>`;
+  });
+
+  return html`<aside class="shot-sidebar"><div class="sidebar-toolbar"><h2>分镜审查</h2><span class="shot-count">${allShots.length} 镜 · ${project.batches.length} 批</span></div>
+    ${batchStrip}
+    ${allShots.length ? html`<div class="scene-groups">${groups}</div>` : html`<p class="sidebar-empty">等待生成分镜</p>`}</aside>`;
 }
 
 function versionInfo(batch: Batch, take: Take): Html {
@@ -70,10 +130,22 @@ function inspector(project: Project, batch: Batch, take: Take): Html {
       <button type="button" class="button button-primary button-small" data-action="select-take" ${(take.id === batch.selected_take_id || take.status !== 'approved') && 'disabled'}>${take.id === batch.selected_take_id ? '已选用' : '选用此版'}</button></div></section>`;
 }
 
-export function reviewView(project: Project, batchId: string | null, takeId: string | null): Html {
+export function reviewView(project: Project, batchId: string | null, takeId: string | null, shotId: string | null = null): Html {
+  const explicitLoose = !batchId && shotId ? project.draft.shots.find((s) => s.id === shotId) : undefined;
+  if (explicitLoose && !batchOf(project, explicitLoose.id)) {
+    const hooked = entriesCovering(project, explicitLoose.id).filter(({ track }) => track.show_in_shot_detail);
+    return html`<div class="workspace">${sidebar(project, undefined, explicitLoose.id)}<main class="main-panel">
+      <div class="panel-heading editor-bar"><div class="heading-detail"><span class="shot-code">${explicitLoose.id}</span><h1 tabindex="-1">${explicitLoose.title}</h1></div></div>
+      <div class="stage">${stagePlaceholder('尚未归入生成批次', '该镜头目前是独立分镜；由 Agent 通过 MCP 建立批次并导入视频后即可在此审查')}</div>
+    </main><aside class="inspector" id="inspector" aria-label="分镜信息">
+      <section class="inspector-section"><h3>画面动作</h3><p class="description">${explicitLoose.action || '待补'}</p></section>
+      <section class="inspector-section"><h3>机位与镜头运动</h3><p class="description">${explicitLoose.camera || '待补'}</p></section>
+      ${hooked.length > 0 && html`<section class="inspector-section"><h3>已挂载轨道参考</h3><ul class="notes">${hooked.map(({ track, entry }) => html`<li class="note"><strong>${track.title}</strong><p>${entry.label || entry.shot_id}</p></li>`)}</ul></section>`}
+    </aside></div>`;
+  }
   const batch = batchById(project, batchId) ?? project.batches.find((item) => item.takes.length) ?? project.batches[0];
   if (!batch) {
-    return html`<div class="workspace">${sidebar(project)}<main class="main-panel"><div class="empty-state"><h2>还没有生成批次</h2><p>Agent 建立批次并导入视频后，可以在这里逐版审查。</p></div></main></div>`;
+    return html`<div class="workspace">${sidebar(project, undefined, shotId)}<main class="main-panel"><div class="empty-state"><h2>还没有生成批次</h2><p>Agent 建立批次并导入视频后，可以在这里逐版审查。</p></div></main></div>`;
   }
   const take = batch.takes.find((item) => item.id === takeId) ?? selectedTake(batch) ?? latestTake(batch);
   const asset = take && assetById(project, take.asset_id);
@@ -88,7 +160,7 @@ export function reviewView(project: Project, batchId: string | null, takeId: str
       : stagePlaceholder('等待视频', 'Agent 用 import_media 把生成的视频导入这个批次后即可审查')}</div>
     ${take && asset && html`<p class="meta review-frame-status" data-review-frame-status>点击画面后用 ← / → 逐帧</p>
       <div class="review-media"><p class="media-filename">${asset.name}</p><p class="meta">时长 ${timecode(asset.duration_ms ?? 0, true)} · 共 ${segmentRanges(project, batch).at(-1)![1]} 帧计划</p></div>`}`;
-  return html`<div class="workspace" data-batch="${batch.id}">${sidebar(project, batch)}<main class="main-panel">${main}</main>
+  return html`<div class="workspace" data-batch="${batch.id}">${sidebar(project, batch, shotId)}<main class="main-panel">${main}</main>
     <aside class="inspector" id="inspector" aria-label="审查">${take ? inspector(project, batch, take) : html`<p class="empty-text">尚无视频版本。</p>`}</aside></div>`;
 }
 

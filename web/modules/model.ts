@@ -146,3 +146,70 @@ export function batchTone(batchId: string): number {
   for (let i = 0; i < batchId.length; i += 1) hash = (hash * 31 + batchId.charCodeAt(i)) >>> 0;
   return hash % 6;
 }
+
+export interface BatchRailCell {
+  lane: number;
+  batchId: string;
+  tone: number;
+  kind: 'single' | 'start' | 'mid' | 'end' | 'pass';
+}
+
+export interface BatchRailLayout {
+  laneCount: number;
+  byShotIndex: Map<number, BatchRailCell[]>;
+}
+
+/** Pure interval-graph lane allocator for batches in strict storyboard shot order. */
+export function computeBatchRails(project: Project): BatchRailLayout {
+  const indexById = new Map(project.draft.shots.map((shot, idx) => [shot.id, idx]));
+  const spans = project.batches.flatMap((batch) => {
+    const indices = batch.segments
+      .map((seg) => indexById.get(seg.shot_id))
+      .filter((i): i is number => i !== undefined)
+      .sort((a, b) => a - b);
+    if (!indices.length) return [];
+    return [{
+      batchId: batch.id,
+      tone: batchTone(batch.id),
+      start: indices[0]!,
+      end: indices[indices.length - 1]!,
+      members: new Set(indices),
+      lane: 0,
+    }];
+  });
+
+  spans.sort((a, b) =>
+    (a.start - b.start)
+    || ((b.end - b.start) - (a.end - a.start))
+    || a.batchId.localeCompare(b.batchId, undefined, { numeric: true, sensitivity: 'base' }),
+  );
+
+  const laneEnds: number[] = [];
+  for (const span of spans) {
+    let assigned = laneEnds.findIndex((end) => end < span.start);
+    if (assigned < 0) {
+      assigned = laneEnds.length;
+      laneEnds.push(span.end);
+    } else {
+      laneEnds[assigned] = span.end;
+    }
+    span.lane = assigned;
+  }
+
+  const byShotIndex = new Map<number, BatchRailCell[]>();
+  for (const span of spans) {
+    for (let i = span.start; i <= span.end; i += 1) {
+      let kind: BatchRailCell['kind'] = 'pass';
+      if (span.members.has(i)) {
+        if (span.start === span.end) kind = 'single';
+        else if (i === span.start) kind = 'start';
+        else if (i === span.end) kind = 'end';
+        else kind = 'mid';
+      }
+      const list = byShotIndex.get(i) ?? [];
+      list.push({ lane: span.lane, batchId: span.batchId, tone: span.tone, kind });
+      byShotIndex.set(i, list);
+    }
+  }
+  return { laneCount: laneEnds.length, byShotIndex };
+}
