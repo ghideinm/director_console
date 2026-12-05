@@ -2,10 +2,11 @@
 
 import { Html, html, stagePlaceholder, timecode } from './html.js';
 import {
-  assetById, batchById, batchOf, batchReady, batchTone, computeBatchRails, entriesCovering, latestTake, mediaUrl,
+  assetById, batchById, batchOf, batchReady, batchTone, computeBatchRails, latestTake, mediaUrl,
   segmentRanges, selectedTake, shotReferences, statusClass, statuses, takeCode,
 } from './model.js';
 import type { Batch, Project, ReviewRegion, Shot, Take } from './model.js';
+import { shotInfoSection } from './overview.js';
 import { bindReviewFrames, frameAt, frameSeconds, loadFrames } from './review-frames.js';
 import { bindReviewRegion, readReviewMark, showReviewRegion } from './review-region.js';
 import { transitionSpec } from './transitions.js';
@@ -133,20 +134,18 @@ function inspector(project: Project, batch: Batch, take: Take): Html {
 export function reviewView(project: Project, batchId: string | null, takeId: string | null, shotId: string | null = null): Html {
   const explicitLoose = !batchId && shotId ? project.draft.shots.find((s) => s.id === shotId) : undefined;
   if (explicitLoose && !batchOf(project, explicitLoose.id)) {
-    const hooked = entriesCovering(project, explicitLoose.id).filter(({ track }) => track.show_in_shot_detail);
     return html`<div class="workspace">${sidebar(project, undefined, explicitLoose.id)}<main class="main-panel">
       <div class="panel-heading editor-bar"><div class="heading-detail"><span class="shot-code">${explicitLoose.id}</span><h1 tabindex="-1">${explicitLoose.title}</h1></div></div>
       <div class="stage">${stagePlaceholder('尚未归入生成批次', '该镜头目前是独立分镜；由 Agent 通过 MCP 建立批次并导入视频后即可在此审查')}</div>
-    </main><aside class="inspector" id="inspector" aria-label="分镜信息">
-      <section class="inspector-section"><h3>画面动作</h3><p class="description">${explicitLoose.action || '待补'}</p></section>
-      <section class="inspector-section"><h3>机位与镜头运动</h3><p class="description">${explicitLoose.camera || '待补'}</p></section>
-      ${hooked.length > 0 && html`<section class="inspector-section"><h3>已挂载轨道参考</h3><ul class="notes">${hooked.map(({ track, entry }) => html`<li class="note"><strong>${track.title}</strong><p>${entry.label || entry.shot_id}</p></li>`)}</ul></section>`}
-    </aside></div>`;
+    </main><aside class="inspector" id="inspector" aria-label="分镜信息">${shotInfoSection(project, explicitLoose)}</aside></div>`;
   }
   const batch = batchById(project, batchId) ?? project.batches.find((item) => item.takes.length) ?? project.batches[0];
   if (!batch) {
     return html`<div class="workspace">${sidebar(project, undefined, shotId)}<main class="main-panel"><div class="empty-state"><h2>还没有生成批次</h2><p>Agent 建立批次并导入视频后，可以在这里逐版审查。</p></div></main></div>`;
   }
+  const activeShot = (shotId && batch.segments.some((s) => s.shot_id === shotId)
+    ? project.draft.shots.find((s) => s.id === shotId)
+    : project.draft.shots.find((s) => s.id === batch.segments[0]?.shot_id)) ?? undefined;
   const take = batch.takes.find((item) => item.id === takeId) ?? selectedTake(batch) ?? latestTake(batch);
   const asset = take && assetById(project, take.asset_id);
   const upstream = batchById(project, batch.after);
@@ -160,8 +159,8 @@ export function reviewView(project: Project, batchId: string | null, takeId: str
       : stagePlaceholder('等待视频', 'Agent 用 import_media 把生成的视频导入这个批次后即可审查')}</div>
     ${take && asset && html`<p class="meta review-frame-status" data-review-frame-status>点击画面后用 ← / → 逐帧</p>
       <div class="review-media"><p class="media-filename">${asset.name}</p><p class="meta">时长 ${timecode(asset.duration_ms ?? 0, true)} · 共 ${segmentRanges(project, batch).at(-1)![1]} 帧计划</p></div>`}`;
-  return html`<div class="workspace" data-batch="${batch.id}">${sidebar(project, batch, shotId)}<main class="main-panel">${main}</main>
-    <aside class="inspector" id="inspector" aria-label="审查">${take ? inspector(project, batch, take) : html`<p class="empty-text">尚无视频版本。</p>`}</aside></div>`;
+  return html`<div class="workspace" data-batch="${batch.id}">${sidebar(project, batch, activeShot?.id ?? shotId)}<main class="main-panel">${main}</main>
+    <aside class="inspector" id="inspector" aria-label="审查">${take ? inspector(project, batch, take) : html`<p class="empty-text">尚无视频版本。</p>`}${activeShot && shotInfoSection(project, activeShot)}</aside></div>`;
 }
 
 export function currentVideo(): HTMLVideoElement | null {

@@ -277,16 +277,26 @@ export function batchWindow(project: Project, batch: Batch, shotId: string): { f
   return { from, to, step: index + 1 };
 }
 
+export function shotInfoSection(project: Project, shot: Shot): Html {
+  const references = shotReferences(project, shot.id);
+  const scene = project.draft.scenes.find((item) => item.id === shot.scene_id);
+  const location = project.draft.locations.find((item) => item.id === scene?.location_id);
+  const cards = entriesCovering(project, shot.id)
+    .filter(({ track }) => track.show_in_shot_detail && !['story', 'scenes', 'cast', 'reference'].includes(track.role));
+  return html`<section class="inspector-section">${info('场景', location?.name ?? '')}${info('画面动作', shot.action)}${info('机位与镜头运动', shot.camera)}
+    ${shot.reference_requirements.length > 0 && info('所需画面', shot.reference_requirements.join('\n'))}
+    ${shotCharacters(project, shot.id).length > 0 && html`<div class="info-block"><div class="info-label">出场角色</div><div class="hooked-card-chars">${characterChips(project, shotCharacters(project, shot.id).map((character) => character.id))}</div></div>`}
+    ${references.length > 0 && html`<div class="info-block"><div class="info-label">参考图</div>${gallery(project, references, true)}</div>`}
+    ${cards.length > 0 && html`<section class="hooked-cards-section" aria-label="本镜资料">${cards.map(({ track, entry }) => entryCard(project, track, entry))}</section>`}
+  </section>`;
+}
+
 function shotDetail(project: Project, shot: Shot): Html {
   const batch = batchOf(project, shot.id);
   const take = batch && (selectedTake(batch) ?? latestTake(batch));
   const video = take && assetById(project, take.asset_id);
   const references = shotReferences(project, shot.id);
-  const scene = project.draft.scenes.find((item) => item.id === shot.scene_id);
-  const location = project.draft.locations.find((item) => item.id === scene?.location_id);
   const window = batch && batchWindow(project, batch, shot.id);
-  const cards = entriesCovering(project, shot.id)
-    .filter(({ track }) => track.show_in_shot_detail && !['story', 'scenes', 'cast', 'reference'].includes(track.role));
   const stage = video && window
     ? html`<video controls preload="metadata" playsinline data-start-frame="${window.from}" src="${mediaUrl(project, video.id)}" ${references[0] && html`poster="${mediaUrl(project, references[0].id)}"`} aria-label="${batch!.id} ${takeCode(take!)}"></video>`
     : references[0] ? html`<img src="${mediaUrl(project, references[0].id)}" alt="${shot.title}参考图">` : stagePlaceholder('暂无参考图和视频', 'Agent 通过 MCP 添加素材后会显示在这里');
@@ -298,10 +308,5 @@ function shotDetail(project: Project, shot: Shot): Html {
       <div class="actions">${batch && html`<button type="button" class="button" ${openAttributes({ kind: 'batch', id: batch.id })}>批次详情</button>`}
         <button type="button" class="button button-primary" data-action="review-shot" data-id="${shot.id}" ${!batch?.takes.length && 'disabled'}>打开审查</button></div></div>
     <div class="overview-detail-body"><div class="stage">${stage}</div>
-      <div class="overview-detail-notes"><section class="inspector-section">${info('场景', location?.name ?? '')}${info('画面动作', shot.action)}${info('机位与镜头运动', shot.camera)}
-        ${shot.reference_requirements.length > 0 && info('所需画面', shot.reference_requirements.join('\n'))}
-        ${shotCharacters(project, shot.id).length > 0 && html`<div class="info-block"><div class="info-label">出场角色</div><div class="hooked-card-chars">${characterChips(project, shotCharacters(project, shot.id).map((character) => character.id))}</div></div>`}
-        ${references.length > 0 && html`<div class="info-block"><div class="info-label">参考图</div>${gallery(project, references, true)}</div>`}
-        ${cards.length > 0 && html`<section class="hooked-cards-section" aria-label="本镜资料">${cards.map(({ track, entry }) => entryCard(project, track, entry))}</section>`}
-      </section></div></div></section>`;
+      <div class="overview-detail-notes">${shotInfoSection(project, shot)}</div></div></section>`;
 }
