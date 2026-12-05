@@ -1,5 +1,3 @@
-import { generationDraftState } from './generation.js';
-
 interface DraftSnapshot {
   fields: string;
   files: File[];
@@ -8,9 +6,7 @@ interface DraftSnapshot {
 const editorSelector = 'form[data-form]:not([data-navigation])';
 
 function snapshot(form: HTMLFormElement): DraftSnapshot {
-  const fields = form.dataset.form === 'generation-batch'
-    ? generationDraftState(form)
-    : [...new FormData(form)].filter((entry) => typeof entry[1] === 'string');
+  const fields = [...new FormData(form)].filter((entry) => typeof entry[1] === 'string');
   const files = Array.from(form.querySelectorAll<HTMLInputElement>('input[type=file]'))
     .flatMap((input) => Array.from(input.files ?? []));
   return { fields: JSON.stringify(fields), files };

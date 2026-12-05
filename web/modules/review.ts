@@ -1,4 +1,4 @@
-import { assetById, latestTake, mediaUrl, referenceImage, selectedTake, takeDurationMs } from './project.js';
+import { assetById, batchToneIndex, latestTake, mediaUrl, referenceImage, reviewOwnerShot, selectedTake, shotApprovedTake, shotHandoffInfo, takeDurationMs } from './project.js';
 import type { Asset, Change, Project, ReviewRegion, Shot, Take } from './project.js';
 import { bindReviewFrames } from './review-frames.js';
 import { bindReviewRegion, readReviewMark, showReviewRegion } from './review-region.js';
@@ -38,32 +38,59 @@ export function reviewVersionInfo(shot: Shot, take?: Take): string {
 
 export function reviewView(item: Project, shot: Shot | undefined, take: Take | undefined): string {
   if (!shot) return noShots('先创建分镜，再把视频导入对应镜头。');
+  const owner = reviewOwnerShot(item, shot);
+  const inherited = owner.id !== shot.id;
   const asset = take ? assetById(item, take.asset_id) : undefined;
-  const art = referenceImage(item, shot);
-  const timing = take && asset ? videoTiming(shot, item.fps, takeDurationMs(take, asset)) : undefined;
-  return `<div class="panel-heading editor-bar"><div class="heading-detail"><span class="shot-code">${escapeHtml(shot.id)}</span><h1 id="review-shot-title" tabindex="-1">${escapeHtml(shot.title)}</h1>${reviewVersionInfo(shot, take)}</div>
-    <button type="button" class="button ${asset ? '' : 'button-primary'}" data-action="upload" data-kind="video">导入视频版本</button></div>
+  const art = referenceImage(item, shot) ?? (inherited ? referenceImage(item, owner) : undefined);
+  const timing = take && asset ? videoTiming(owner, item.fps, takeDurationMs(take, asset)) : undefined;
+  const handoff = shotHandoffInfo(item, shot);
+  const inheritBar = inherited
+    ? `<div class="review-inherit-bar" role="region" aria-label="同批次共用视频">
+        <span class="inherit-badge">共用原片</span>
+        <span>审查视频、状态与意见同步自同批次主镜 <strong>${escapeHtml(owner.id)}</strong> · ${escapeHtml(owner.title)}</span>
+        <div class="actions">
+          <button type="button" class="button button-small" data-action="shot" data-id="${escapeHtml(owner.id)}">跳转 ${escapeHtml(owner.id)}</button>
+        </div>
+      </div>`
+    : '';
+  const chainBar = handoff.batchId || handoff.upstreamId
+    ? `<div class="review-batch-chain" role="region" aria-label="批次接力进度">
+        ${handoff.batchId ? `<span class="shot-batch-pill batch-tone-${batchToneIndex(handoff.batchId)}">${escapeHtml(handoff.batchId)} 接力链</span>` : '<span class="shot-batch-pill batch-tone-0">首尾帧接力</span>'}
+        <div class="review-chain-steps">${(handoff.chain.length ? handoff.chain : [shot]).map((member, idx) => {
+          const approved = !!shotApprovedTake(member);
+          const current = member.id === shot.id;
+          return `${idx > 0 ? '<span class="chain-arrow" aria-hidden="true">→</span>' : ''}<button type="button" class="chain-step${current ? ' is-current' : ''}${approved ? ' is-approved' : ''}" data-action="shot" data-id="${escapeHtml(member.id)}" aria-current="${current}" title="${escapeHtml(`${member.id} · ${member.title}${approved ? '（已通过）' : ''}`)}">${escapeHtml(member.id)}${approved ? ' ✓' : ''}</button>`;
+        }).join('')}</div>
+        ${handoff.upstreamId ? `<button type="button" class="button button-small${handoff.upstreamApproved ? ' button-primary' : ''}" data-action="extract-handoff-frame" data-shot-id="${escapeHtml(shot.id)}" ${handoff.upstreamApproved ? '' : 'disabled'}>${handoff.upstreamApproved ? `取 ${escapeHtml(handoff.upstreamId)} 尾帧作首帧` : `等 ${escapeHtml(handoff.upstreamId)} 审过`}</button>` : ''}
+      </div>`
+    : '';
+  return `<div class="panel-heading editor-bar"><div class="heading-detail"><span class="shot-code">${escapeHtml(shot.id)}</span><h1 id="review-shot-title" tabindex="-1">${escapeHtml(shot.title)}</h1>${reviewVersionInfo(owner, take)}</div>
+    <button type="button" class="button ${asset ? '' : 'button-primary'}" data-action="upload" data-kind="video">${inherited ? `给父镜 ${escapeHtml(owner.id)} 导入视频` : '导入视频版本'}</button></div>
+    ${inheritBar}
+    ${chainBar}
     <div class="stage">${take && asset
-      ? videoPlayer(item, shot, take, asset, art)
-      : stagePlaceholder('等待分镜视频', '导入这一镜的 MP4 或 WebM 开始审查')}</div>
+      ? videoPlayer(item, owner, take, asset, art)
+      : stagePlaceholder('等待分镜视频', inherited ? `父镜 ${owner.id} 尚未导入视频` : '导入这一镜的 MP4 或 WebM 开始审查')}</div>
     ${take && asset ? reviewFrameStatus : ''}
     ${asset && timing ? `<div class="review-media"><p class="media-filename">${escapeHtml(asset.name)}</p><p class="meta">${timing.text}${timing.difference ? ` · <strong class="edit-checklist-issue">${timing.difference}</strong>` : ''}</p></div>` : ''}`;
 }
 
 export function reviewPanel(item: Project, shot: Shot, take: Take | undefined): string {
-  if (!take) return '<section class="inspector-section"><h3>视频版本</h3><p class="empty-text">导入后可切换版本并添加时间点意见。</p></section>';
-  const latest = latestTake(shot);
-  const choices = shot.takes.map((entry) => {
+  const owner = reviewOwnerShot(item, shot);
+  const inherited = owner.id !== shot.id;
+  if (!take) return `<section class="inspector-section"><h3>视频版本${inherited ? ` <span class="meta">（继承自 ${escapeHtml(owner.id)}）</span>` : ''}</h3><p class="empty-text">${inherited ? `父镜 ${escapeHtml(owner.id)} 尚未导入视频。` : '导入后可切换版本并添加时间点意见。'}</p></section>`;
+  const latest = latestTake(owner);
+  const choices = owner.takes.map((entry) => {
     const name = assetById(item, entry.asset_id)?.name ?? '素材缺失';
-    return `<li><button class="take-button" type="button" data-action="take" data-id="${escapeHtml(entry.id)}" aria-current="${entry.id === take.id}" title="${escapeHtml(name)}"><span class="take-id">${takeCode(entry)}</span><span class="take-name">${escapeHtml(name)}</span><span class="status-${statusClass(entry.status)}">${statuses[entry.status]}${shot.selected_take_id === entry.id ? ' · 选用' : ''}${latest?.id === entry.id ? ' · 最新' : ''}</span></button></li>`;
+    return `<li><button class="take-button" type="button" data-action="take" data-id="${escapeHtml(entry.id)}" aria-current="${entry.id === take.id}" title="${escapeHtml(name)}"><span class="take-id">${takeCode(entry)}</span><span class="take-name">${escapeHtml(name)}</span><span class="status-${statusClass(entry.status)}">${statuses[entry.status]}${owner.selected_take_id === entry.id ? ' · 选用' : ''}${latest?.id === entry.id ? ' · 最新' : ''}</span></button></li>`;
   }).join('');
   const notes = take.comments.map((comment) => {
     const time = timecode(comment.at_ms, true);
     const region = comment.region ? ` data-review-region="${escapeHtml(JSON.stringify(comment.region))}" aria-label="定位到 ${time} 的画面框选"` : '';
     return `<li class="note"><button type="button" class="note-time meta" data-action="seek-video" data-ms="${comment.at_ms}"${region}>${time}</button>${comment.region ? ' <span class="meta">画面框选</span>' : ''}<p>${escapeHtml(comment.text)}</p></li>`;
   }).join('');
-  return `<section class="inspector-section"><h3>视频版本</h3><ul class="take-list">${choices}</ul></section>
-    <section class="inspector-section"><h3>${takeCode(take)} 审查意见</h3><form class="stack" data-form="comment">
+  return `<section class="inspector-section"><h3>视频版本${inherited ? ` <span class="meta">（继承自 ${escapeHtml(owner.id)}）</span>` : ''}</h3><ul class="take-list">${choices}</ul></section>
+    <section class="inspector-section"><h3>${takeCode(take)} 审查意见${inherited ? ` <span class="meta">（同步到 ${escapeHtml(owner.id)}）</span>` : ''}</h3><form class="stack" data-form="comment">
       <input type="hidden" name="region_mark">
       <div class="actions"><button type="button" class="button button-small" data-action="draw-review-region" aria-pressed="false" disabled>框选画面</button>
         <button type="button" class="button button-small" data-action="clear-review-region" hidden>清除框选</button></div>
@@ -71,10 +98,10 @@ export function reviewPanel(item: Project, shot: Shot, take: Take | undefined): 
       <label class="field">时间点 <output id="review-clock" class="meta">00:00.000</output><textarea name="text" rows="3" placeholder="写下这版视频需要调整的地方" required></textarea></label>
       <div class="actions"><button type="submit" class="button">添加意见</button></div>
     </form>${notes ? `<ul class="notes">${notes}</ul>` : ''}</section>
-    <section class="inspector-section"><h3>审查决定</h3><div class="actions">
+    <section class="inspector-section"><h3>审查决定${inherited ? ` <span class="meta">（作用于 ${escapeHtml(owner.id)}）</span>` : ''}</h3><div class="actions">
       <button type="button" class="button button-small" data-action="take-status" data-status="approved" aria-pressed="${take.status === 'approved'}">通过</button>
       <button type="button" class="button button-small" data-action="take-status" data-status="changes_requested" aria-pressed="${take.status === 'changes_requested'}">返工</button>
-      <button type="button" class="button button-primary button-small" data-action="select-take" ${take.id === shot.selected_take_id || take.status !== 'approved' ? 'disabled' : ''}>${take.id === shot.selected_take_id ? '已选用' : '选用此版'}</button>
+      <button type="button" class="button button-primary button-small" data-action="select-take" ${take.id === owner.selected_take_id || take.status !== 'approved' ? 'disabled' : ''}>${take.id === owner.selected_take_id ? '已选用' : '选用此版'}</button>
     </div></section>`;
 }
 

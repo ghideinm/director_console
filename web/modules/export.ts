@@ -1,4 +1,4 @@
-import { latestTake, projectUrl, selectedTake, takeDurationMs } from './project.js';
+import { latestTake, projectUrl, reviewOwnerShot, selectedTake, takeDurationMs } from './project.js';
 import type { Project, ProjectSummary, Shot } from './project.js';
 import { escapeHtml, statuses, takeCode, videoTiming } from './view.js';
 
@@ -12,9 +12,15 @@ export function planExport(project: Project) {
   for (const shot of project.draft.shots) {
     const take = selectedTake(shot);
     if (!take) {
-      const latest = latestTake(shot);
-      const label = shot.takes.some((entry) => entry.status === 'approved') ? '已通过 · 未选用'
-        : latest ? statuses[latest.status] : '未导入视频';
+      const owner = reviewOwnerShot(project, shot);
+      if (owner.id !== shot.id && selectedTake(owner)) {
+        selected++;
+        continue;
+      }
+      const latest = latestTake(owner);
+      const label = owner.takes.some((entry) => entry.status === 'approved') ? (owner.id !== shot.id ? `共用 ${owner.id} · 已通过未选用` : '已通过 · 未选用')
+        : latest ? (owner.id !== shot.id ? `共用 ${owner.id} · ${statuses[latest.status]}` : statuses[latest.status])
+          : (owner.id !== shot.id ? `共用 ${owner.id} · 未导入视频` : '未导入视频');
       issues.push({ shot, kind: 'gap', label });
       continue;
     }

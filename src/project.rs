@@ -93,10 +93,46 @@ pub struct ProjectSummary {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Draft {
     pub outline: String,
-    pub characters: Vec<Subject>,
+    pub characters: Vec<Character>,
     pub locations: Vec<Subject>,
     pub scenes: Vec<Scene>,
     pub shots: Vec<Shot>,
+}
+
+fn new_note_id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CharacterNote {
+    #[serde(default = "new_note_id")]
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CharacterAudioRef {
+    pub asset_id: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Character {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub notes: Vec<CharacterNote>,
+    #[serde(default)]
+    pub image_asset_ids: Vec<String>,
+    #[serde(default)]
+    pub audio_refs: Vec<CharacterAudioRef>,
+    #[serde(default)]
+    pub library_card_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -112,6 +148,31 @@ pub struct Scene {
     pub title: String,
     pub location_id: String,
     pub description: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionKind {
+    Cut,
+    FrameChain,
+    Dissolve,
+    FadeBlack,
+    FadeWhite,
+    Wipe,
+    WhipPan,
+    MatchCut,
+    JumpCut,
+    JCut,
+    LCut,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ShotTransition {
+    pub kind: TransitionKind,
+    #[serde(default)]
+    pub duration_frames: Option<u32>,
+    #[serde(default)]
+    pub note: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -130,6 +191,16 @@ pub struct Shot {
     pub takes: Vec<Take>,
     #[serde(default)]
     pub selected_take_id: Option<String>,
+    #[serde(default)]
+    pub transition_in: Option<ShotTransition>,
+    #[serde(default)]
+    pub batch_id: Option<String>,
+    #[serde(default)]
+    pub handoff_from_shot_id: Option<String>,
+    #[serde(default)]
+    pub handoff_note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_shot_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -200,10 +271,29 @@ pub struct FrameHandoff {
     pub head_asset_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackModule {
+    Text,
+    Image,
+    Audio,
+    Video,
+    Character,
+    Hook,
+}
+
+fn default_track_modules() -> Vec<TrackModule> {
+    vec![TrackModule::Image, TrackModule::Text]
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CustomTrack {
     pub id: String,
     pub title: String,
+    #[serde(default = "default_track_modules")]
+    pub modules: Vec<TrackModule>,
+    #[serde(default)]
+    pub hook_target_track_id: Option<String>,
     #[serde(default)]
     pub entries: Vec<CustomTrackEntry>,
 }
@@ -213,9 +303,21 @@ pub struct CustomTrack {
 pub struct CustomTrackEntry {
     pub id: String,
     pub shot_id: String,
+    #[serde(default)]
+    pub end_shot_id: Option<String>,
     pub label: String,
     pub offset_frames: Option<u32>,
     pub image_asset_id: Option<String>,
+    #[serde(default)]
+    pub image_asset_ids: Vec<String>,
+    #[serde(default)]
+    pub audio_asset_ids: Vec<String>,
+    #[serde(default)]
+    pub video_asset_ids: Vec<String>,
+    #[serde(default)]
+    pub character_ids: Vec<String>,
+    #[serde(default)]
+    pub notes: Vec<CharacterNote>,
 }
 
 #[derive(Deserialize)]
@@ -223,19 +325,46 @@ struct CustomTrackEntryFields {
     id: Option<String>,
     shot_id: String,
     #[serde(default)]
+    end_shot_id: Option<String>,
+    #[serde(default)]
     label: String,
     offset_frames: Option<u32>,
     image_asset_id: Option<String>,
+    #[serde(default)]
+    image_asset_ids: Vec<String>,
+    #[serde(default)]
+    audio_asset_ids: Vec<String>,
+    #[serde(default)]
+    video_asset_ids: Vec<String>,
+    #[serde(default)]
+    character_ids: Vec<String>,
+    #[serde(default)]
+    notes: Vec<CharacterNote>,
 }
 
 impl From<CustomTrackEntryFields> for CustomTrackEntry {
     fn from(fields: CustomTrackEntryFields) -> Self {
+        let mut image_asset_ids = fields.image_asset_ids;
+        if let Some(ref primary) = fields.image_asset_id
+            && !image_asset_ids.contains(primary)
+        {
+            image_asset_ids.insert(0, primary.clone());
+        }
+        let image_asset_id = fields
+            .image_asset_id
+            .or_else(|| image_asset_ids.first().cloned());
         Self {
             id: fields.id.unwrap_or_else(|| fields.shot_id.clone()),
             shot_id: fields.shot_id,
+            end_shot_id: fields.end_shot_id.filter(|s| !s.trim().is_empty()),
             label: fields.label,
             offset_frames: fields.offset_frames,
-            image_asset_id: fields.image_asset_id,
+            image_asset_id,
+            image_asset_ids,
+            audio_asset_ids: fields.audio_asset_ids,
+            video_asset_ids: fields.video_asset_ids,
+            character_ids: fields.character_ids,
+            notes: fields.notes,
         }
     }
 }
@@ -319,6 +448,7 @@ impl ReviewRegion {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Attach {
@@ -340,8 +470,17 @@ pub enum Attach {
         track_id: String,
         entry: CustomTrackEntry,
     },
+    CharacterImage {
+        character_id: String,
+    },
+    CharacterAudio {
+        character_id: String,
+        #[serde(default)]
+        label: String,
+    },
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Change {
@@ -407,6 +546,55 @@ pub enum Change {
         #[serde(default)]
         region: Option<ReviewRegion>,
     },
+    RemoveTake {
+        shot_id: String,
+        take_id: String,
+    },
+    SetShotCharacters {
+        shot_id: String,
+        character_ids: Vec<String>,
+    },
+    SetShotTransition {
+        shot_id: String,
+        #[serde(default)]
+        transition: Option<ShotTransition>,
+    },
+    SetShotHandoff {
+        shot_id: String,
+        #[serde(default)]
+        batch_id: Option<String>,
+        #[serde(default)]
+        handoff_from_shot_id: Option<String>,
+        #[serde(default)]
+        handoff_note: String,
+    },
+    SetShotParent {
+        shot_id: String,
+        #[serde(default)]
+        parent_shot_id: Option<String>,
+    },
+    AddCharacterImage {
+        character_id: String,
+        asset_id: String,
+    },
+    RemoveCharacterImage {
+        character_id: String,
+        asset_id: String,
+    },
+    SetPrimaryCharacterImage {
+        character_id: String,
+        asset_id: String,
+    },
+    AddCharacterAudio {
+        character_id: String,
+        asset_id: String,
+        #[serde(default)]
+        label: String,
+    },
+    RemoveCharacterAudio {
+        character_id: String,
+        asset_id: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -422,6 +610,10 @@ impl Store {
             .canonicalize()
             .with_context(|| format!("打开项目目录 {}", root.display()))?;
         Ok(Self { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn list(&self) -> Result<Vec<ProjectSummary>> {
@@ -588,9 +780,15 @@ impl Draft {
         let characters = collect_ids(self.characters.iter().map(|item| &item.id), "人物")?;
         let locations = collect_ids(self.locations.iter().map(|item| &item.id), "场景")?;
         let scenes = collect_ids(self.scenes.iter().map(|item| &item.id), "场次")?;
-        collect_ids(self.shots.iter().map(|item| &item.id), "镜头")?;
+        let shot_ids = collect_ids(self.shots.iter().map(|item| &item.id), "镜头")?;
 
-        for entry in self.characters.iter().chain(&self.locations) {
+        for entry in &self.characters {
+            nonempty(&entry.name, &format!("条目 {} 的名称", entry.id))?;
+            for note in &entry.notes {
+                nonempty(&note.title, &format!("人物 {} 的文本块标题", entry.id))?;
+            }
+        }
+        for entry in &self.locations {
             nonempty(&entry.name, &format!("条目 {} 的名称", entry.id))?;
         }
         for scene in &self.scenes {
@@ -623,6 +821,52 @@ impl Draft {
                 }
                 if !seen.insert(id) {
                     return Err(invalid(format!("镜头 {} 重复关联出场人物 {}", shot.id, id)));
+                }
+            }
+            if let Some(upstream) = shot
+                .handoff_from_shot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if upstream == shot.id {
+                    return Err(invalid(format!(
+                        "镜头 {} 不能以自己作为上游接力镜头",
+                        shot.id
+                    )));
+                }
+                if !shot_ids.contains(upstream) {
+                    return Err(invalid(format!(
+                        "镜头 {} 的上游接力镜头 {} 不存在",
+                        shot.id, upstream
+                    )));
+                }
+            }
+            if let Some(parent_id) = shot
+                .parent_shot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if parent_id == shot.id {
+                    return Err(invalid(format!("镜头 {} 不能以自己作为父镜头", shot.id)));
+                }
+                let Some(parent) = self.shots.iter().find(|s| s.id == parent_id) else {
+                    return Err(invalid(format!(
+                        "镜头 {} 的父镜头 {} 不存在",
+                        shot.id, parent_id
+                    )));
+                };
+                if parent
+                    .parent_shot_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    return Err(invalid(format!(
+                        "镜头 {} 的父镜头 {} 已经是二级子镜，最多支持两级层级",
+                        shot.id, parent_id
+                    )));
                 }
             }
         }
@@ -717,6 +961,134 @@ impl Project {
                 text,
                 region,
             } => self.add_comment(&shot_id, &take_id, at_ms, text, region)?,
+            Change::RemoveTake { shot_id, take_id } => self.remove_take(&shot_id, &take_id)?,
+            Change::SetShotCharacters {
+                shot_id,
+                character_ids,
+            } => self.set_shot_characters(&shot_id, character_ids)?,
+            Change::SetShotTransition {
+                shot_id,
+                mut transition,
+            } => {
+                if let Some(ref mut item) = transition {
+                    item.note = item.note.trim().to_owned();
+                }
+                let shot = self.shot_mut(&shot_id)?;
+                shot.transition_in = transition;
+            }
+            Change::SetShotHandoff {
+                shot_id,
+                batch_id,
+                handoff_from_shot_id,
+                handoff_note,
+            } => {
+                let batch_id = batch_id
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let handoff_from_shot_id = handoff_from_shot_id
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                if let Some(ref upstream) = handoff_from_shot_id {
+                    if upstream == &shot_id {
+                        return Err(invalid(format!(
+                            "镜头 {shot_id} 不能以自己作为上游接力镜头"
+                        )));
+                    }
+                    if !self.draft.shots.iter().any(|s| &s.id == upstream) {
+                        return Err(invalid(format!(
+                            "镜头 {shot_id} 的上游接力镜头 {upstream} 不存在"
+                        )));
+                    }
+                }
+                let shot = self.shot_mut(&shot_id)?;
+                shot.batch_id = batch_id;
+                shot.handoff_from_shot_id = handoff_from_shot_id;
+                shot.handoff_note = handoff_note.trim().to_owned();
+            }
+            Change::SetShotParent {
+                shot_id,
+                parent_shot_id,
+            } => {
+                let mut resolved_parent = parent_shot_id
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                if !self.draft.shots.iter().any(|s| s.id == shot_id) {
+                    return Err(invalid(format!("镜头 {shot_id} 不存在")));
+                }
+                if let Some(ref pid) = resolved_parent {
+                    let Some(target) = self.draft.shots.iter().find(|s| &s.id == pid) else {
+                        return Err(invalid(format!("目标父镜头 {pid} 不存在")));
+                    };
+                    // If dropped onto a level-2 child, resolve to its level-1 parent.
+                    if let Some(grandparent) = target
+                        .parent_shot_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        resolved_parent = Some(grandparent.to_owned());
+                    }
+                }
+                if resolved_parent.as_deref() == Some(shot_id.as_str()) {
+                    return Err(invalid(format!("镜头 {shot_id} 不能设为自己的子镜")));
+                }
+                if let Some(ref target_parent) = resolved_parent {
+                    // Flatten any existing children of `shot_id` under the new parent (max 2 levels).
+                    for child in &mut self.draft.shots {
+                        if child.parent_shot_id.as_deref() == Some(shot_id.as_str()) {
+                            child.parent_shot_id = Some(target_parent.clone());
+                        }
+                    }
+                }
+                let shot = self.shot_mut(&shot_id)?;
+                shot.parent_shot_id = resolved_parent;
+            }
+            Change::AddCharacterImage {
+                character_id,
+                asset_id,
+            } => self.add_character_image(&character_id, asset_id)?,
+            Change::RemoveCharacterImage {
+                character_id,
+                asset_id,
+            } => {
+                let character = self.character_mut(&character_id)?;
+                let index = character
+                    .image_asset_ids
+                    .iter()
+                    .position(|id| id == &asset_id)
+                    .ok_or_else(|| invalid(format!("人物 {character_id} 未关联这张图片")))?;
+                character.image_asset_ids.remove(index);
+            }
+            Change::SetPrimaryCharacterImage {
+                character_id,
+                asset_id,
+            } => {
+                self.asset(&asset_id, AssetKind::Image)?;
+                let character = self.character_mut(&character_id)?;
+                let index = character
+                    .image_asset_ids
+                    .iter()
+                    .position(|id| id == &asset_id)
+                    .ok_or_else(|| invalid(format!("人物 {character_id} 未关联这张图片")))?;
+                character.image_asset_ids[..=index].rotate_right(1);
+            }
+            Change::AddCharacterAudio {
+                character_id,
+                asset_id,
+                label,
+            } => self.add_character_audio(&character_id, asset_id, label)?,
+            Change::RemoveCharacterAudio {
+                character_id,
+                asset_id,
+            } => {
+                let character = self.character_mut(&character_id)?;
+                let index = character
+                    .audio_refs
+                    .iter()
+                    .position(|item| item.asset_id == asset_id)
+                    .ok_or_else(|| invalid(format!("人物 {character_id} 未关联这段音频")))?;
+                character.audio_refs.remove(index);
+            }
         }
         Ok(())
     }
@@ -749,6 +1121,12 @@ impl Project {
         for track in &mut tracks {
             nonempty(&track.title, "自定义轨道名称")?;
             track.title = track.title.trim().to_owned();
+            if track.modules.is_empty() {
+                track.modules = default_track_modules();
+            } else {
+                let mut seen = HashSet::new();
+                track.modules.retain(|m| seen.insert(*m));
+            }
             collect_ids(track.entries.iter().map(|entry| &entry.id), "自定义标记")?;
             for entry in &mut track.entries {
                 let duration = lengths.get(entry.shot_id.as_str()).copied();
@@ -768,31 +1146,71 @@ impl Project {
         let shot_id = &entry.shot_id;
         let duration = duration
             .ok_or_else(|| invalid(format!("自定义轨道 {track_title} 的镜头 {shot_id} 不存在")))?;
+        if let Some(ref end_id) = entry.end_shot_id
+            && !self.draft.shots.iter().any(|s| &s.id == end_id)
+        {
+            return Err(invalid(format!(
+                "自定义轨道 {track_title} 的结束镜头 {end_id} 不存在"
+            )));
+        }
         if entry.offset_frames.is_some_and(|offset| offset >= duration) {
             return Err(invalid(format!(
                 "自定义轨道 {track_title} 的标记 {} 超出镜头 {shot_id} 的时长",
                 entry.id
             )));
         }
-        if let Some(id) = &entry.image_asset_id {
+        if let Some(id) = &entry.image_asset_id
+            && !entry.image_asset_ids.contains(id)
+        {
+            entry.image_asset_ids.insert(0, id.clone());
+        }
+        entry.image_asset_id = entry.image_asset_ids.first().cloned();
+        for id in &entry.image_asset_ids {
             self.asset(id, AssetKind::Image)?;
+        }
+        for id in &entry.audio_asset_ids {
+            self.asset(id, AssetKind::Audio)?;
+        }
+        for id in &entry.video_asset_ids {
+            self.asset(id, AssetKind::Video)?;
+        }
+        let valid_chars: HashSet<_> = self
+            .draft
+            .characters
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        for cid in &entry.character_ids {
+            if !valid_chars.contains(cid.as_str()) {
+                return Err(invalid(format!(
+                    "自定义轨道 {track_title} 引用的角色 {cid} 不存在"
+                )));
+            }
+        }
+        for note in &mut entry.notes {
+            note.title = note.title.trim().to_owned();
+            nonempty(
+                &note.title,
+                &format!("自定义轨道 {track_title} 的文本块标题"),
+            )?;
         }
         entry.label = entry.label.trim().to_owned();
         Ok(())
     }
 
-    fn attach_custom_track_image(
+    fn attach_custom_track_asset(
         &mut self,
         track_id: &str,
         mut entry: CustomTrackEntry,
         asset_id: String,
+        kind: AssetKind,
     ) -> Result<()> {
         let index = self
             .custom_tracks
             .iter()
             .position(|track| track.id == track_id)
             .ok_or_else(|| invalid(format!("自定义轨道 {track_id} 不存在")))?;
-        let track = &self.custom_tracks[index];
+        let track_title = self.custom_tracks[index].title.clone();
         let duration = self
             .draft
             .shots
@@ -800,8 +1218,45 @@ impl Project {
             .find(|shot| shot.id == entry.shot_id)
             .map(|shot| shot.duration_frames);
         collect_ids(std::iter::once(&entry.id), "自定义标记")?;
-        entry.image_asset_id = Some(asset_id);
-        self.normalize_custom_entry(&mut entry, &track.title, duration)?;
+        if let Some(existing) = self.custom_tracks[index]
+            .entries
+            .iter()
+            .find(|item| item.id == entry.id)
+        {
+            if entry.image_asset_ids.is_empty() {
+                entry.image_asset_ids = existing.image_asset_ids.clone();
+            }
+            if entry.audio_asset_ids.is_empty() {
+                entry.audio_asset_ids = existing.audio_asset_ids.clone();
+            }
+            if entry.video_asset_ids.is_empty() {
+                entry.video_asset_ids = existing.video_asset_ids.clone();
+            }
+            if entry.character_ids.is_empty() {
+                entry.character_ids = existing.character_ids.clone();
+            }
+            if entry.notes.is_empty() {
+                entry.notes = existing.notes.clone();
+            }
+        }
+        match kind {
+            AssetKind::Image => {
+                entry.image_asset_ids.retain(|id| id != &asset_id);
+                entry.image_asset_ids.insert(0, asset_id.clone());
+                entry.image_asset_id = Some(asset_id);
+            }
+            AssetKind::Audio => {
+                if !entry.audio_asset_ids.contains(&asset_id) {
+                    entry.audio_asset_ids.push(asset_id);
+                }
+            }
+            AssetKind::Video => {
+                if !entry.video_asset_ids.contains(&asset_id) {
+                    entry.video_asset_ids.push(asset_id);
+                }
+            }
+        }
+        self.normalize_custom_entry(&mut entry, &track_title, duration)?;
         let entries = &mut self.custom_tracks[index].entries;
         if let Some(existing) = entries.iter_mut().find(|existing| existing.id == entry.id) {
             *existing = entry;
@@ -875,16 +1330,53 @@ impl Project {
                 .entries
                 .retain(|entry| new_lengths.contains_key(entry.shot_id.as_str()));
         }
+        let new_shot_ids: HashSet<String> = new_lengths.keys().map(|id| (*id).to_owned()).collect();
         for shot in &mut draft.shots {
+            shot.batch_id = shot
+                .batch_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            shot.handoff_from_shot_id = shot
+                .handoff_from_shot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            shot.handoff_note = shot.handoff_note.trim().to_owned();
+            shot.parent_shot_id = shot
+                .parent_shot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             if let Some(old) = old_shots.get(shot.id.as_str()) {
                 shot.reference_asset_ids
                     .clone_from(&old.reference_asset_ids);
                 shot.takes.clone_from(&old.takes);
                 shot.selected_take_id.clone_from(&old.selected_take_id);
+                if shot.transition_in.is_none() {
+                    shot.transition_in.clone_from(&old.transition_in);
+                }
+                if shot.parent_shot_id.is_none()
+                    && let Some(ref old_parent) = old.parent_shot_id
+                    && new_shot_ids.contains(old_parent)
+                {
+                    shot.parent_shot_id = Some(old_parent.clone());
+                }
             } else {
                 shot.reference_asset_ids.clear();
                 shot.takes.clear();
                 shot.selected_take_id = None;
+            }
+        }
+        for character in &draft.characters {
+            for asset_id in &character.image_asset_ids {
+                self.asset(asset_id, AssetKind::Image)?;
+            }
+            for audio in &character.audio_refs {
+                self.asset(&audio.asset_id, AssetKind::Audio)?;
             }
         }
         self.draft = draft;
@@ -902,6 +1394,7 @@ impl Project {
         }
 
         let id = asset.id.clone();
+        let kind = asset.kind;
         self.assets.push(asset);
         match attach {
             None => Ok(()),
@@ -915,9 +1408,91 @@ impl Project {
                 self.add_shared_clip(&batch_id, ranges, id)
             }
             Some(Attach::CustomTrackImage { track_id, entry }) => {
-                self.attach_custom_track_image(&track_id, entry, id)
+                self.attach_custom_track_asset(&track_id, entry, id, kind)
+            }
+            Some(Attach::CharacterImage { character_id }) => {
+                self.add_character_image(&character_id, id)
+            }
+            Some(Attach::CharacterAudio {
+                character_id,
+                label,
+            }) => self.add_character_audio(&character_id, id, label),
+        }
+    }
+
+    fn character_mut(&mut self, character_id: &str) -> Result<&mut Character> {
+        self.draft
+            .characters
+            .iter_mut()
+            .find(|item| item.id == character_id)
+            .ok_or_else(|| invalid(format!("人物 {character_id} 不存在")))
+    }
+
+    fn add_character_image(&mut self, character_id: &str, asset_id: String) -> Result<()> {
+        self.asset(&asset_id, AssetKind::Image)?;
+        let character = self.character_mut(character_id)?;
+        if character.image_asset_ids.contains(&asset_id) {
+            return Err(invalid(format!("人物 {character_id} 已关联这张图片")));
+        }
+        character.image_asset_ids.push(asset_id);
+        Ok(())
+    }
+
+    fn add_character_audio(
+        &mut self,
+        character_id: &str,
+        asset_id: String,
+        label: String,
+    ) -> Result<()> {
+        self.asset(&asset_id, AssetKind::Audio)?;
+        let character = self.character_mut(character_id)?;
+        if character
+            .audio_refs
+            .iter()
+            .any(|item| item.asset_id == asset_id)
+        {
+            return Err(invalid(format!("人物 {character_id} 已关联这段音频")));
+        }
+        character.audio_refs.push(CharacterAudioRef {
+            asset_id,
+            label: label.trim().to_owned(),
+        });
+        Ok(())
+    }
+
+    fn remove_take(&mut self, shot_id: &str, take_id: &str) -> Result<()> {
+        let shot = self.shot_mut(shot_id)?;
+        let index = shot
+            .takes
+            .iter()
+            .position(|item| item.id == take_id)
+            .ok_or_else(|| invalid(format!("视频版本 {take_id} 不存在")))?;
+        shot.takes.remove(index);
+        if shot.selected_take_id.as_deref() == Some(take_id) {
+            shot.selected_take_id = None;
+        }
+        Ok(())
+    }
+
+    fn set_shot_characters(&mut self, shot_id: &str, character_ids: Vec<String>) -> Result<()> {
+        let valid: HashSet<_> = self
+            .draft
+            .characters
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect();
+        let mut seen = HashSet::new();
+        for id in &character_ids {
+            if !valid.contains(id.as_str()) {
+                return Err(invalid(format!("人物 {id} 不存在")));
+            }
+            if !seen.insert(id.as_str()) {
+                return Err(invalid(format!("镜头 {shot_id} 重复关联人物 {id}")));
             }
         }
+        let shot = self.shot_mut(shot_id)?;
+        shot.character_ids = character_ids;
+        Ok(())
     }
 
     fn add_reference(&mut self, shot_id: &str, asset_id: String) -> Result<()> {
@@ -970,10 +1545,11 @@ impl Project {
     ) -> Result<()> {
         self.asset(&asset_id, AssetKind::Video)?;
         let shot = self.shot_mut(shot_id)?;
+        let next_version = shot.takes.iter().map(|t| t.version).max().unwrap_or(0) + 1;
         shot.takes.push(Take {
             id: Uuid::new_v4().to_string(),
             asset_id,
-            version: shot.takes.len() + 1,
+            version: next_version,
             status: TakeStatus::Pending,
             comments: Vec::new(),
             source_range,
@@ -1076,6 +1652,22 @@ impl Project {
                 region,
             });
         Ok(())
+    }
+
+    pub fn shot_approved_take(&self, shot_id: &str) -> Option<&Take> {
+        let shot = self.draft.shots.iter().find(|s| s.id == shot_id)?;
+        if let Some(selected_id) = shot.selected_take_id.as_deref()
+            && let Some(take) = shot
+                .takes
+                .iter()
+                .find(|t| t.id == selected_id && t.status == TakeStatus::Approved)
+        {
+            return Some(take);
+        }
+        shot.takes
+            .iter()
+            .filter(|t| t.status == TakeStatus::Approved)
+            .max_by_key(|t| t.version)
     }
 
     fn shot_mut(&mut self, id: &str) -> Result<&mut Shot> {

@@ -23,10 +23,14 @@ impl Drop for TestDirectory {
 fn draft() -> Draft {
     Draft {
         outline: "停电以后点一盏灯".into(),
-        characters: vec![Subject {
+        characters: vec![Character {
             id: "keeper".into(),
             name: "值班员".into(),
             description: "夜班".into(),
+            notes: Vec::new(),
+            image_asset_ids: Vec::new(),
+            audio_refs: Vec::new(),
+            library_card_id: None,
         }],
         locations: vec![Subject {
             id: "station".into(),
@@ -56,6 +60,11 @@ fn shot(id: &str) -> Shot {
         reference_asset_ids: Vec::new(),
         takes: Vec::new(),
         selected_take_id: None,
+        transition_in: None,
+        batch_id: None,
+        handoff_from_shot_id: None,
+        handoff_note: String::new(),
+        parent_shot_id: None,
     }
 }
 
@@ -704,6 +713,8 @@ fn invalid_custom_tracks_do_not_replace_saved_tracks() {
             tracks: vec![CustomTrack {
                 id: "lighting".into(),
                 title: "灯光".into(),
+                modules: vec![TrackModule::Image, TrackModule::Text],
+                hook_target_track_id: None,
                 entries: Vec::new(),
             }],
         },
@@ -795,6 +806,8 @@ fn attaching_custom_track_image_upserts_marker_and_rolls_back_bad_targets() {
             tracks: vec![CustomTrack {
                 id: "lighting".into(),
                 title: "灯光".into(),
+                modules: vec![TrackModule::Image, TrackModule::Text],
+                hook_target_track_id: None,
                 entries: Vec::new(),
             }],
         },
@@ -813,9 +826,15 @@ fn attaching_custom_track_image_upserts_marker_and_rolls_back_bad_targets() {
             entry: CustomTrackEntry {
                 id: "marker".into(),
                 shot_id: "S01".into(),
+                end_shot_id: None,
                 label: " 点灯 ".into(),
                 offset_frames: Some(offset_frames),
                 image_asset_id: Some("request-supplied-id".into()),
+                image_asset_ids: Vec::new(),
+                audio_asset_ids: Vec::new(),
+                video_asset_ids: Vec::new(),
+                character_ids: Vec::new(),
+                notes: Vec::new(),
             },
         }),
     };

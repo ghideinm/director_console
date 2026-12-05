@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Seek, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -61,6 +61,8 @@ impl Intake {
             offset_frames,
             custom_track_entry,
             generation_batch_id,
+            character_id,
+            character_audio_label,
         } = options;
         let source = self.source();
         let size = fs::metadata(&source).context("无法读取暂存素材")?.len();
@@ -73,8 +75,8 @@ impl Intake {
         let (extension, content_type) = file_format(name, kind)?;
         let media = probe(&source, kind)?;
         let mut duration_ms = media.duration_ms;
-        let attach = match (generation_batch_id, custom_track_entry) {
-            (Some(batch_id), None)
+        let attach = match (generation_batch_id, custom_track_entry, character_id) {
+            (Some(batch_id), None, None)
                 if kind == AssetKind::Video && shot_id.is_none() && offset_frames == 0 =>
             {
                 let project = store.load(project_id)?;
@@ -98,14 +100,31 @@ impl Intake {
                     .max();
                 Some(Attach::SharedClip { batch_id, ranges })
             }
-            (Some(_), _) => return Err(StoreError::Invalid("共用原片批次只能单独导入视频".into())),
-            (None, Some((track_id, entry))) if kind == AssetKind::Image && shot_id.is_none() => {
+            (Some(_), _, _) => {
+                return Err(StoreError::Invalid("共用原片批次只能单独导入视频".into()));
+            }
+            (None, Some((track_id, entry)), None) if shot_id.is_none() => {
                 Some(Attach::CustomTrackImage { track_id, entry })
             }
-            (None, Some(_)) => {
-                return Err(StoreError::Invalid("自定义标记只能单独导入图片".into()));
+            (None, Some(_), _) => {
+                return Err(StoreError::Invalid(
+                    "自定义轨道素材不能同时挂载到分镜".into(),
+                ));
             }
-            (None, None) => shot_id.map(|shot_id| match kind {
+            (None, None, Some(character_id)) if shot_id.is_none() => match kind {
+                AssetKind::Image => Some(Attach::CharacterImage { character_id }),
+                AssetKind::Audio => Some(Attach::CharacterAudio {
+                    character_id,
+                    label: character_audio_label.unwrap_or_default(),
+                }),
+                AssetKind::Video => {
+                    return Err(StoreError::Invalid("角色卡只支持挂载图片或音频素材".into()));
+                }
+            },
+            (None, None, Some(_)) => {
+                return Err(StoreError::Invalid("角色卡素材不能同时挂载到分镜".into()));
+            }
+            (None, None, None) => shot_id.map(|shot_id| match kind {
                 AssetKind::Image => Attach::Reference { shot_id },
                 AssetKind::Audio => Attach::Audio {
                     shot_id,
@@ -151,9 +170,36 @@ pub struct ImportOptions {
     pub offset_frames: u32,
     pub custom_track_entry: Option<(String, CustomTrackEntry)>,
     pub generation_batch_id: Option<String>,
+    pub character_id: Option<String>,
+    pub character_audio_label: Option<String>,
 }
 
-fn file_format(name: &str, kind: AssetKind) -> Result<(String, &'static str), StoreError> {
+pub fn import_file(
+    store: &Store,
+    project_id: &str,
+    file: &Path,
+    options: ImportOptions,
+) -> Result<ImportResult, StoreError> {
+    let name = file
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| StoreError::Invalid("素材缺少文件名".into()))?;
+    let intake = Intake::open(store, project_id)?;
+    let source = File::open(file).with_context(|| format!("无法读取 {}", file.display()))?;
+    let mut target = File::create(intake.source()).context("无法写入暂存素材")?;
+    let size = io::copy(&mut source.take(MAX_UPLOAD_BYTES + 1), &mut target)
+        .context("无法复制素材文件")?;
+    if size > MAX_UPLOAD_BYTES {
+        return Err(StoreError::Invalid("素材超过 512 MB".into()));
+    }
+    drop(target);
+    intake.commit(store, project_id, name, options)
+}
+
+pub(crate) fn file_format(
+    name: &str,
+    kind: AssetKind,
+) -> Result<(String, &'static str), StoreError> {
     let extension = Path::new(name)
         .extension()
         .and_then(|value| value.to_str())
@@ -194,12 +240,13 @@ struct Format {
     duration: Option<String>,
 }
 
-struct MediaProbe {
-    duration_ms: Option<u64>,
-    stream_end_ms: Option<u64>,
+pub(crate) struct MediaProbe {
+    pub(crate) duration_ms: Option<u64>,
+    #[allow(dead_code)]
+    pub(crate) stream_end_ms: Option<u64>,
 }
 
-fn probe(path: &Path, kind: AssetKind) -> Result<MediaProbe, StoreError> {
+pub(crate) fn probe(path: &Path, kind: AssetKind) -> Result<MediaProbe, StoreError> {
     let output = Command::new("ffprobe")
         .args([
             "-v",
@@ -662,6 +709,151 @@ pub fn export_selected(
     let mut file = archive.finish().context("无法完成导出")?;
     file.rewind().context("无法读取导出内容")?;
     Ok((file, project.revision))
+}
+
+pub fn extract_last_frame_for_handoff(
+    store: &Store,
+    project_id: &str,
+    shot_id: &str,
+    expected_revision: u64,
+) -> Result<ImportResult, StoreError> {
+    let project = store.load(project_id)?;
+    if project.revision != expected_revision {
+        return Err(StoreError::Conflict {
+            expected: expected_revision,
+            actual: project.revision,
+        });
+    }
+    let shot = project
+        .draft
+        .shots
+        .iter()
+        .find(|s| s.id == shot_id)
+        .ok_or_else(|| StoreError::Invalid(format!("镜头 {shot_id} 不存在")))?;
+    let upstream_id = shot
+        .handoff_from_shot_id
+        .as_deref()
+        .ok_or_else(|| StoreError::Invalid(format!("镜头 {shot_id} 未设置上游接力镜头")))?
+        .to_owned();
+    let upstream_take = project
+        .shot_approved_take(&upstream_id)
+        .ok_or_else(|| {
+            StoreError::Invalid(format!(
+                "上游镜头 {upstream_id} 尚无审核通过的视频版本，请先审核通过后再抽尾帧"
+            ))
+        })?
+        .clone();
+    let upstream_asset = project
+        .assets
+        .iter()
+        .find(|a| a.id == upstream_take.asset_id && a.kind == AssetKind::Video)
+        .ok_or_else(|| StoreError::Invalid(format!("上游镜头 {upstream_id} 的视频素材文件缺失")))?;
+    let video_path = store
+        .project_dir(project_id)?
+        .join("media")
+        .join(&upstream_asset.filename);
+    if !video_path.is_file() {
+        return Err(StoreError::Invalid(format!(
+            "上游镜头 {upstream_id} 的视频文件不存在"
+        )));
+    }
+
+    let intake = Intake::open(store, project_id)?;
+    let out_path = intake.source();
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-y"]);
+    if let Some(range) = &upstream_take.source_range {
+        let seek_sec = range.end_ms.saturating_sub(60) as f64 / 1000.0;
+        cmd.args(["-ss", &format!("{seek_sec:.3}")]);
+    } else {
+        cmd.args(["-sseof", "-0.15"]);
+    }
+    let status = cmd
+        .arg("-i")
+        .arg(&video_path)
+        .args([
+            "-update",
+            "1",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2",
+            "-vcodec",
+            "png",
+        ])
+        .arg(&out_path)
+        .status()
+        .context("无法启动 ffmpeg 提取尾帧，请先安装 FFmpeg")?;
+    if !status.success() {
+        return Err(StoreError::Invalid(format!(
+            "无法从上游镜头 {upstream_id} 提取尾帧"
+        )));
+    }
+
+    let filename = format!("handoff_{upstream_id}_to_{shot_id}.png");
+    let imported = intake.commit(
+        store,
+        project_id,
+        &filename,
+        ImportOptions {
+            expected_revision,
+            kind: AssetKind::Image,
+            shot_id: Some(shot_id.to_owned()),
+            offset_frames: 0,
+            custom_track_entry: None,
+            generation_batch_id: None,
+            character_id: None,
+            character_audio_label: None,
+        },
+    )?;
+
+    let mut project = store.apply(
+        project_id,
+        imported.project.revision,
+        Change::SetPrimaryReference {
+            shot_id: shot_id.to_owned(),
+            asset_id: imported.asset.id.clone(),
+        },
+    )?;
+
+    // Also keep the unified `track-ref` timeline track in sync if it exists.
+    if project.custom_tracks.iter().any(|t| t.id == "track-ref") {
+        let mut tracks = project.custom_tracks.clone();
+        if let Some(ref_track) = tracks.iter_mut().find(|t| t.id == "track-ref") {
+            if let Some(entry) = ref_track.entries.iter_mut().find(|e| e.shot_id == shot_id) {
+                entry.image_asset_id = Some(imported.asset.id.clone());
+                entry.image_asset_ids.retain(|id| id != &imported.asset.id);
+                entry.image_asset_ids.insert(0, imported.asset.id.clone());
+                if entry.label.is_empty() {
+                    entry.label = format!("{shot_id} 接力首帧");
+                }
+            } else {
+                ref_track.entries.push(CustomTrackEntry {
+                    id: format!("ref-{shot_id}"),
+                    shot_id: shot_id.to_owned(),
+                    end_shot_id: None,
+                    label: format!("{shot_id} 接力首帧"),
+                    offset_frames: None,
+                    image_asset_id: Some(imported.asset.id.clone()),
+                    image_asset_ids: vec![imported.asset.id.clone()],
+                    audio_asset_ids: Vec::new(),
+                    video_asset_ids: Vec::new(),
+                    character_ids: Vec::new(),
+                    notes: Vec::new(),
+                });
+            }
+        }
+        project = store.apply(
+            project_id,
+            project.revision,
+            Change::SetCustomTracks { tracks },
+        )?;
+    }
+
+    Ok(ImportResult {
+        project,
+        asset: imported.asset,
+    })
 }
 
 #[cfg(test)]

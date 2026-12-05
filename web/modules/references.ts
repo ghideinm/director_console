@@ -1,10 +1,14 @@
-import { mediaUrl, referenceImages } from './project.js';
+import { mediaUrl, referenceImages, shotHandoffInfo } from './project.js';
 import type { Asset, Project, Shot } from './project.js';
 import { escapeHtml } from './view.js';
 
 export function referencesPanel(item: Project, shot: Shot, editable = true): string {
   const resources = referenceImages(item, shot);
-  const add = editable ? '<button type="button" class="button button-small" data-action="upload" data-kind="image">添加图片</button>' : '';
+  const handoff = shotHandoffInfo(item, shot);
+  const extractBtn = editable && handoff.upstreamId
+    ? `<button type="button" class="button button-small${handoff.upstreamApproved ? ' button-primary' : ''}" data-action="extract-handoff-frame" data-shot-id="${escapeHtml(shot.id)}" ${handoff.upstreamApproved ? '' : 'disabled'} title="${escapeHtml(handoff.upstreamApproved ? `从 ${handoff.upstreamId} 已通过视频提取尾帧并设为本镜主参考图` : `需先在视频审查中将上游 ${handoff.upstreamId} 标记为通过`)}">取 ${escapeHtml(handoff.upstreamId)} 尾帧作首帧</button>`
+    : '';
+  const add = editable ? `<div class="actions">${extractBtn}<button type="button" class="button button-small" data-action="upload" data-kind="image">添加图片</button></div>` : '';
   const requirements = editable && shot.reference_requirements.length
     ? `<div class="info-block"><div class="info-label">所需画面</div><p class="description">${escapeHtml(shot.reference_requirements.join('\n'))}</p></div>` : '';
   const thumbnails = resources.map((asset, index) => {

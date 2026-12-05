@@ -17,6 +17,7 @@ use tokio_util::io::ReaderStream;
 use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
+use crate::library::{self, CardPayload, LibraryCard};
 use crate::media::{self, ImportOptions, Intake, MAX_UPLOAD_BYTES};
 use crate::project::{
     AssetKind, Change, CustomTrackEntry, Project, ProjectSummary, Store, StoreError,
@@ -119,8 +120,39 @@ pub async fn serve(store: Store, port: u16) -> anyhow::Result<()> {
         .route("/api/projects/{id}/draft", post(generate))
         .route("/api/projects/{id}/changes", post(apply))
         .route(
+            "/api/projects/{id}/character-cards/import",
+            post(import_library_card),
+        )
+        .route(
+            "/api/projects/{id}/characters/{character_id}/publish",
+            post(publish_character_card),
+        )
+        .route(
+            "/api/character-cards",
+            get(list_character_cards).post(create_character_card),
+        )
+        .route(
+            "/api/character-cards/{card_id}",
+            get(get_character_card)
+                .put(update_character_card)
+                .delete(delete_character_card),
+        )
+        .route(
+            "/api/character-cards/{card_id}/media",
+            post(upload_character_card_media)
+                .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES as usize + 64 * 1024)),
+        )
+        .route(
+            "/api/character-cards/{card_id}/media/{asset_id}",
+            get(get_character_card_media).delete(delete_character_card_media),
+        )
+        .route(
             "/api/projects/{id}/assets",
             post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES as usize + 64 * 1024)),
+        )
+        .route(
+            "/api/projects/{id}/shots/{shot_id}/handoff-frame",
+            post(extract_handoff_frame),
         )
         .route("/api/projects/{id}/media/{asset_id}", get(get_media))
         .route(
@@ -285,6 +317,8 @@ async fn upload(
     let mut custom_track_id = None;
     let mut custom_entry = None;
     let mut generation_batch_id = None;
+    let mut character_id = None;
+    let mut character_audio_label = None;
     while let Some(mut field) = multipart
         .next_field()
         .await
@@ -378,6 +412,22 @@ async fn upload(
                         .map_err(|_| ApiError::invalid("自定义标记格式无效"))?,
                 );
             }
+            Some("character_id") if character_id.is_none() => {
+                character_id = Some(
+                    field
+                        .text()
+                        .await
+                        .map_err(|e| ApiError::invalid(e.body_text()))?,
+                );
+            }
+            Some("character_audio_label") if character_audio_label.is_none() => {
+                character_audio_label = Some(
+                    field
+                        .text()
+                        .await
+                        .map_err(|e| ApiError::invalid(e.body_text()))?,
+                );
+            }
             _ => return Err(ApiError::invalid("素材字段未知或重复")),
         }
     }
@@ -412,8 +462,28 @@ async fn upload(
                 offset_frames: offset.unwrap_or(0),
                 custom_track_entry,
                 generation_batch_id,
+                character_id,
+                character_audio_label,
             },
         )?;
+        Ok((StatusCode::CREATED, Json(result)))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct HandoffFrameRequest {
+    expected_revision: u64,
+}
+
+async fn extract_handoff_frame(
+    State(store): State<Store>,
+    Path((id, shot_id)): Path<(String, String)>,
+    Json(body): Json<HandoffFrameRequest>,
+) -> ApiResult<impl IntoResponse> {
+    blocking(move || {
+        let result =
+            media::extract_last_frame_for_handoff(&store, &id, &shot_id, body.expected_revision)?;
         Ok((StatusCode::CREATED, Json(result)))
     })
     .await
@@ -425,14 +495,73 @@ fn parse_field<T: std::str::FromStr>(value: &str, label: &str) -> ApiResult<T> {
         .map_err(|_| ApiError::invalid(format!("{label}无效")))
 }
 
+#[derive(Deserialize)]
+struct MediaQuery {
+    w: Option<u32>,
+}
+
+fn ensure_image_thumbnail(src: &std::path::Path, asset_id: &str, width: u32) -> PathBuf {
+    let w = width.clamp(32, 640);
+    let Some(media_dir) = src.parent() else {
+        return src.to_path_buf();
+    };
+    let thumbs_dir = media_dir.join(".thumbs");
+    let thumb_path = thumbs_dir.join(format!("{asset_id}_w{w}.jpg"));
+    if thumb_path.exists() {
+        return thumb_path;
+    }
+    if std::fs::create_dir_all(&thumbs_dir).is_err() {
+        return src.to_path_buf();
+    }
+    let tmp_path = thumbs_dir.join(format!("{asset_id}_w{w}_{}.tmp.jpg", uuid::Uuid::new_v4()));
+    let filter = format!("scale='min({w},iw)':-2:flags=lanczos");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-i"])
+        .arg(src)
+        .args(["-vf", &filter, "-frames:v", "1", "-q:v", "4"])
+        .arg(&tmp_path)
+        .status();
+    if matches!(status, Ok(s) if s.success()) && tmp_path.exists() {
+        if std::fs::rename(&tmp_path, &thumb_path).is_ok() {
+            return thumb_path;
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+        if thumb_path.exists() {
+            return thumb_path;
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    src.to_path_buf()
+}
+
 async fn get_media(
     State(store): State<Store>,
     Path((id, asset_id)): Path<(String, String)>,
+    Query(query): Query<MediaQuery>,
     request: Request,
 ) -> ApiResult<Response> {
-    let (path, _) = blocking(move || Ok(media_file(&store, &id, &asset_id)?)).await?;
-    let response = ServeFile::new(path).oneshot(request).await?;
-    Ok(response.into_response())
+    let req_w = query.w;
+    let (path, is_thumb) = blocking(move || {
+        let (path, kind) = media_file(&store, &id, &asset_id)?;
+        if kind == AssetKind::Image
+            && let Some(w) = req_w
+        {
+            let thumb = ensure_image_thumbnail(&path, &asset_id, w);
+            let used_thumb = thumb != path;
+            return Ok((thumb, used_thumb));
+        }
+        Ok((path, false))
+    })
+    .await?;
+    let mut response = ServeFile::new(path).oneshot(request).await?.into_response();
+    if is_thumb {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+    }
+    Ok(response)
 }
 
 fn media_file(store: &Store, id: &str, asset_id: &str) -> Result<(PathBuf, AssetKind), StoreError> {
@@ -615,4 +744,195 @@ impl From<io::Error> for ApiError {
     fn from(error: io::Error) -> Self {
         Self::internal(error)
     }
+}
+
+async fn list_character_cards(State(store): State<Store>) -> ApiResult<Json<Vec<LibraryCard>>> {
+    blocking(move || Ok(Json(library::list_cards(&store)?))).await
+}
+
+async fn get_character_card(
+    State(store): State<Store>,
+    Path(card_id): Path<String>,
+) -> ApiResult<Json<LibraryCard>> {
+    blocking(move || Ok(Json(library::get_card(&store, &card_id)?))).await
+}
+
+async fn create_character_card(
+    State(store): State<Store>,
+    Json(payload): Json<CardPayload>,
+) -> ApiResult<(StatusCode, Json<LibraryCard>)> {
+    blocking(move || {
+        Ok((
+            StatusCode::CREATED,
+            Json(library::create_card(&store, payload)?),
+        ))
+    })
+    .await
+}
+
+async fn update_character_card(
+    State(store): State<Store>,
+    Path(card_id): Path<String>,
+    Json(payload): Json<CardPayload>,
+) -> ApiResult<Json<LibraryCard>> {
+    blocking(move || Ok(Json(library::update_card(&store, &card_id, payload)?))).await
+}
+
+async fn delete_character_card(
+    State(store): State<Store>,
+    Path(card_id): Path<String>,
+) -> ApiResult<StatusCode> {
+    blocking(move || {
+        library::delete_card(&store, &card_id)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+#[derive(Serialize)]
+struct CardMediaResult {
+    card: LibraryCard,
+    asset: crate::project::Asset,
+}
+
+async fn upload_character_card_media(
+    State(store): State<Store>,
+    Path(card_id): Path<String>,
+    mut multipart: Multipart,
+) -> ApiResult<(StatusCode, Json<CardMediaResult>)> {
+    let staging = tempfile::tempdir().map_err(ApiError::internal)?;
+    let source = staging.path().join("upload");
+    let mut filename = None;
+    let mut kind = None;
+    let mut label = String::new();
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::invalid(e.body_text()))?
+    {
+        match field.name() {
+            Some("file") if filename.is_none() => {
+                filename = field.file_name().map(str::to_owned);
+                if filename.is_none() {
+                    return Err(ApiError::invalid("请提供文件名"));
+                }
+                let mut file = tokio::fs::File::create(&source)
+                    .await
+                    .map_err(ApiError::internal)?;
+                let mut length = 0;
+                while let Some(chunk) = field
+                    .chunk()
+                    .await
+                    .map_err(|e| ApiError::invalid(e.body_text()))?
+                {
+                    length += chunk.len() as u64;
+                    if length > MAX_UPLOAD_BYTES {
+                        return Err(ApiError::Message(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "素材超过 512 MB".into(),
+                        ));
+                    }
+                    file.write_all(&chunk).await.map_err(ApiError::internal)?;
+                }
+                file.flush().await.map_err(ApiError::internal)?;
+            }
+            Some("kind") if kind.is_none() => {
+                let value = field
+                    .text()
+                    .await
+                    .map_err(|e| ApiError::invalid(e.body_text()))?;
+                kind = Some(
+                    serde_json::from_value(json!(value))
+                        .map_err(|_| ApiError::invalid("未知素材类型"))?,
+                );
+            }
+            Some("label") => {
+                label = field
+                    .text()
+                    .await
+                    .map_err(|e| ApiError::invalid(e.body_text()))?;
+            }
+            _ => return Err(ApiError::invalid("角色卡素材字段未知或重复")),
+        }
+    }
+    let filename = filename.ok_or_else(|| ApiError::invalid("请选择素材文件"))?;
+    let kind: AssetKind = kind.ok_or_else(|| ApiError::invalid("缺少素材类型"))?;
+    blocking(move || {
+        let _keep = staging;
+        let (card, asset) =
+            library::add_card_media(&store, &card_id, kind, &filename, &source, label)?;
+        Ok((StatusCode::CREATED, Json(CardMediaResult { card, asset })))
+    })
+    .await
+}
+
+async fn get_character_card_media(
+    State(store): State<Store>,
+    Path((card_id, asset_id)): Path<(String, String)>,
+    request: Request,
+) -> ApiResult<Response> {
+    let (_, path) =
+        blocking(move || Ok(library::card_media_path(&store, &card_id, &asset_id)?)).await?;
+    let response = ServeFile::new(path).oneshot(request).await?;
+    Ok(response.into_response())
+}
+
+async fn delete_character_card_media(
+    State(store): State<Store>,
+    Path((card_id, asset_id)): Path<(String, String)>,
+) -> ApiResult<Json<LibraryCard>> {
+    blocking(move || {
+        Ok(Json(library::remove_card_media(
+            &store, &card_id, &asset_id,
+        )?))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct ImportCardRequest {
+    expected_revision: u64,
+    card_id: String,
+    #[serde(default)]
+    character_id: Option<String>,
+}
+
+async fn import_library_card(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(req): Json<ImportCardRequest>,
+) -> ApiResult<Json<Project>> {
+    blocking(move || {
+        Ok(Json(library::import_card_to_project(
+            &store,
+            &id,
+            req.expected_revision,
+            &req.card_id,
+            req.character_id,
+        )?))
+    })
+    .await
+}
+
+#[derive(Serialize)]
+struct PublishCardResponse {
+    project: Project,
+    card: LibraryCard,
+}
+
+async fn publish_character_card(
+    State(store): State<Store>,
+    Path((id, character_id)): Path<(String, String)>,
+    Json(rev): Json<Revision>,
+) -> ApiResult<Json<PublishCardResponse>> {
+    blocking(move || {
+        let (project, card) = library::publish_character_to_library(
+            &store,
+            &id,
+            rev.expected_revision,
+            &character_id,
+        )?;
+        Ok(Json(PublishCardResponse { project, card }))
+    })
+    .await
 }

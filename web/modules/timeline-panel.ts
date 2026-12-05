@@ -1,14 +1,14 @@
+import { characterCardPanel, charactersHubPanel, libraryCardEditorPanel, shotCastPanel } from './character-cards.js';
 import { customTrackEditor } from './custom-tracks.js';
-import { generationForm } from './generation.js';
-import { audioPanel } from './preview.js';
-import { assetById, mediaUrl, referenceImage, referenceImages, reviewedTake } from './project.js';
-import type { Project, Scene, Shot, Entity } from './project.js';
+import { assetById, mediaUrl, referenceImage, referenceImages, reviewOwnerShot, reviewedTake } from './project.js';
+import type { LibraryCard, Project, Scene, Shot, Entity } from './project.js';
 import { referencesPanel } from './references.js';
 import { reviewFrameStatus, reviewPanel, reviewVersionInfo, videoPlayer } from './review.js';
+import { transitionPanel } from './transitions.js';
 import { escapeHtml, takeCode } from './view.js';
 
-export type TimelineKind = 'add' | 'locations' | 'scenes' | 'characters' | 'shots' | 'references' | 'reviews' | 'sounds'
-  | 'scene' | 'shot' | 'batch' | 'reference' | 'review' | 'audio' | 'cast' | 'custom' | 'location';
+export type TimelineKind = 'add' | 'story' | 'locations' | 'scenes' | 'characters' | 'shots' | 'references' | 'reviews' | 'sounds'
+  | 'scene' | 'shot' | 'reference' | 'review' | 'audio' | 'cast' | 'shot-cast' | 'library-card' | 'transition' | 'custom' | 'location';
 
 export interface TimelineTarget {
   kind: TimelineKind;
@@ -19,16 +19,28 @@ export interface TimelineTarget {
 }
 
 interface DraftEditors {
+  story: () => string;
   scene: (scene?: Scene) => string;
   shot: (shot?: Shot) => string;
   entity: (type: 'characters' | 'locations', entity?: Entity) => string;
 }
 
 const labels: Record<TimelineKind, string> = {
-  add: '添加', locations: '场景', scenes: '场次', characters: '人物', shots: '分镜', references: '参考图', reviews: '视频审查', sounds: '声音',
-  scene: '场次', shot: '分镜', batch: '生成批次', reference: '参考图', review: '视频审查',
-  audio: '声音', cast: '人物', custom: '自定义轨道', location: '场景',
+  add: '添加', story: '剧情', locations: '场景', scenes: '场次', characters: '角色卡库', shots: '分镜', references: '参考图', reviews: '视频审查', sounds: '声音',
+  scene: '场次', shot: '分镜', reference: '参考图', review: '视频审查',
+  audio: '声音', cast: '角色卡', 'shot-cast': '本镜出场角色', 'library-card': '全局角色卡', transition: '转场效果', custom: '自定义轨道', location: '场景',
 };
+
+function audioPanel(project: Project, shot: Shot, cueId?: string): string {
+  const cues = project.audio.filter((item) => item.shot_id === shot.id && (!cueId || item.id === cueId));
+  return `<section class="inspector-section"><h3>音效参考</h3>
+    ${cues.length ? `<div class="asset-list">${cues.map((cue) => {
+      const asset = assetById(project, cue.asset_id);
+      return `<form class="asset-row audio-cue" data-form="move-audio" data-id="${escapeHtml(cue.id)}"><span class="cue-name">${escapeHtml(asset?.name ?? '素材缺失')}</span><label class="field">起点（秒）<input type="number" name="offset" min="0" max="${(shot.duration_frames - 1) / project.fps}" step="any" value="${cue.offset_frames / project.fps}" required></label><button class="button button-small" type="submit">应用</button><button class="button button-small" data-action="remove-audio" data-id="${escapeHtml(cue.id)}" type="button">移除</button></form>`;
+    }).join('')}</div>` : '<p class="empty-text">这一镜暂无音效参考</p>'}
+    <div class="actions audio-upload"><label class="field">镜内起点（秒）<input id="audio-offset" type="number" min="0" max="${(shot.duration_frames - 1) / project.fps}" step="any" value="0"></label><button type="button" class="button button-small" data-action="upload" data-kind="audio">添加音频</button></div>
+  </section>`;
+}
 
 export function timelineAttributes(target: TimelineTarget, action = 'timeline-open'): string {
   return `data-action="${action}" data-kind="${target.kind}"
@@ -46,7 +58,7 @@ function list(items: string[]): string {
     : '<p class="empty-text">暂无条目</p>';
 }
 
-function group(project: Project, kind: TimelineKind, shot: Shot | undefined): string | undefined {
+function group(project: Project, kind: TimelineKind, shot: Shot | undefined, libraryCards: LibraryCard[]): string | undefined {
   if (kind === 'locations') {
     return timelineButton('timeline-create', 'location', '添加场景') +
       list(project.draft.locations.map((location) => timelineButton('timeline-open', 'location', location.name, { id: location.id })));
@@ -58,8 +70,7 @@ function group(project: Project, kind: TimelineKind, shot: Shot | undefined): st
         scheduled.has(scene.id) ? scene.title : `${scene.title} · 未排分镜`, { id: scene.id })));
   }
   if (kind === 'characters') {
-    return timelineButton('timeline-create', 'cast', '添加人物') +
-      list(project.draft.characters.map((person) => timelineButton('timeline-open', 'cast', person.name, { id: person.id })));
+    return charactersHubPanel(project, libraryCards);
   }
   if (kind === 'sounds') {
     return (shot ? timelineButton('timeline-create', 'audio', `给 ${shot.id} 添加声音`, { shotId: shot.id }) : '') +
@@ -89,96 +100,74 @@ function imagePreview(project: Project, shot: Shot, entryId?: string): string {
       <div class="actions"><button class="button" type="submit">关联参考图</button></div></form>` : ''}`;
 }
 
-function actor(project: Project, target: TimelineTarget, editors: DraftEditors): string {
-  const person = project.draft.characters.find((item) => item.id === target.id);
-  if (!person || !project.draft.shots.length) return editors.entity('characters', person);
-  const shot = project.draft.shots.find((item) => item.id === target.shotId);
-  const appearances = project.draft.shots.filter((item) => item.character_ids.includes(person.id));
-  return `${shot ? `<form class="card stack" data-form="timeline-cast" data-id="${escapeHtml(person.id)}" data-shot-id="${escapeHtml(shot.id)}">
-    <label><input type="checkbox" name="appears" ${shot.character_ids.includes(person.id) ? 'checked' : ''}> 在 ${escapeHtml(shot.id)} · ${escapeHtml(shot.title)} 出场</label>
-    <div class="actions"><button class="button" type="submit">保存出场</button></div></form>` : ''}
-    ${editors.entity('characters', person)}<h3>出场镜头</h3>${list(appearances.map((item) =>
-      timelineButton('timeline-open', 'cast', `${item.id} · ${item.title}`, { id: person.id, shotId: item.id })))}
-    <form class="stack" data-form="timeline-cast-jump" data-navigation data-id="${escapeHtml(person.id)}">
-      <label class="field">选择镜头<select name="shot_id" required>${project.draft.shots.map((item) => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.id)} · ${escapeHtml(item.title)}</option>`).join('')}</select></label>
-      <div class="actions"><button class="button" type="submit">编辑出场</button></div>
-    </form>`;
-}
-
 function contextualAdd(target: TimelineTarget | undefined, shot: Shot | undefined): string {
   if (target?.kind === 'custom' && target.id) {
-    return timelineButton('timeline-custom-entry-add', 'custom', '在当前轨道添加标注', { id: target.id, shotId: shot?.id });
+    return timelineButton('timeline-custom-entry-add', 'custom', '在当前轨道添加卡片', { id: target.id, shotId: shot?.id });
   }
-  if (target?.kind === 'batch' && target.id) {
-    return timelineButton('timeline-open', 'batch', '在当前批次加入镜头', { id: target.id });
-  }
-  if (target?.kind === 'scene' && target.id) {
-    return timelineButton('timeline-create', 'shot', '在当前场次添加分镜', { id: target.id });
-  }
-  if (target?.kind === 'cast' && target.id && shot) {
-    return timelineButton('timeline-open', 'cast', `编辑人物在 ${shot.id} 的出场`, { id: target.id, shotId: shot.id });
-  }
-  if (!target) return '';
-  const kinds: Partial<Record<TimelineKind, TimelineKind>> = {
-    locations: 'location', location: 'location', characters: 'cast',
-    scenes: 'scene', shots: 'shot', references: 'reference', reference: 'reference',
-    reviews: 'review', review: 'review', sounds: 'audio', audio: 'audio',
-  };
-  const kind = kinds[target.kind];
-  if (!kind || (!shot && ['reference', 'review', 'audio'].includes(kind))) return '';
-  const label = kind === 'review' ? '视频版本' : labels[kind];
-  const scoped = shot && ['reference', 'review', 'audio'].includes(kind);
-  return timelineButton('timeline-create', kind, scoped ? `给 ${shot.id} 添加${label}` : `添加${label}`, { shotId: shot?.id });
+  return '';
 }
 
-function content(project: Project, target: TimelineTarget, active: Shot | undefined, editors: DraftEditors): string {
+function content(project: Project, target: TimelineTarget, active: Shot | undefined, editors: DraftEditors, libraryCards: LibraryCard[]): string {
   const { kind, id, entryId } = target;
-  const found = group(project, kind, active);
+  const found = group(project, kind, active, libraryCards);
   if (found !== undefined) return found;
-  const shot = project.draft.shots.find((item) => item.id === (kind === 'audio' ? target.shotId : id)) ?? active;
+  const shot = project.draft.shots.find((item) => item.id === (kind === 'audio' || kind === 'shot-cast' || kind === 'transition' ? target.shotId : id)) ?? active;
   switch (kind) {
     case 'add': {
-      const kinds: TimelineKind[] = ['custom', 'batch', 'scene', 'shot', 'cast', 'location'];
-      if (active) kinds.push('reference', 'audio', 'review');
-      return contextualAdd(target.context, active) + list(kinds.map((entry) => timelineButton('timeline-create', entry,
-        entry === 'review' ? '添加视频版本' : `添加${labels[entry]}`, { shotId: active?.id })));
+      const items: { kind: TimelineKind; label: string }[] = [
+        { kind: 'custom', label: '新建轨道' },
+        { kind: 'shot', label: '添加分镜' },
+        { kind: 'cast', label: '新建角色卡' },
+        { kind: 'library-card', label: '新建全局角色卡（跨项目）' },
+      ];
+      return contextualAdd(target.context, active) + list(items.map((entry) =>
+        timelineButton('timeline-create', entry.kind, entry.label, { shotId: active?.id })));
     }
+    case 'story': return editors.story();
     case 'custom': return customTrackEditor(project, project.custom_tracks.find((track) => track.id === id), entryId, active?.id);
-    case 'batch': return generationForm(project, project.generation_batches.find((batch) => batch.id === id));
     case 'scene': return project.draft.locations.length
       ? editors.scene(project.draft.scenes.find((scene) => scene.id === id))
       : '<p class="empty-text">建立场景后即可添加场次。</p>' + timelineButton('timeline-create', 'location', '添加场景');
     case 'shot': return editors.shot(project.draft.shots.find((item) => item.id === id));
-    case 'cast': return actor(project, target, editors);
+    case 'cast': return characterCardPanel(project, project.draft.characters.find((item) => item.id === id), libraryCards, target.shotId);
+    case 'shot-cast': return shot ? shotCastPanel(project, shot, libraryCards) : '<p class="empty-text">先选择分镜。</p>';
+    case 'library-card': return libraryCardEditorPanel(libraryCards.find((card) => card.id === id), project);
+    case 'transition': return shot ? transitionPanel(project, shot) : '<p class="empty-text">先选择分镜。</p>';
     case 'location': return editors.entity('locations', project.draft.locations.find((location) => location.id === id));
     case 'reference': return shot ? imagePreview(project, shot, entryId) : '<p class="empty-text">先添加分镜。</p>';
     case 'review': {
       if (!shot) return '<p class="empty-text">先添加分镜。</p>';
-      const take = reviewedTake(shot, entryId);
+      const owner = reviewOwnerShot(project, shot);
+      const inherited = owner.id !== shot.id;
+      const take = reviewedTake(owner, entryId);
       const asset = take && assetById(project, take.asset_id);
-      return `${reviewVersionInfo(shot, take)}${take && asset ? `<div class="stage timeline-media">${videoPlayer(project, shot, take, asset, referenceImage(project, shot), 'timeline-review-video')}</div>${reviewFrameStatus}` : ''}
-        <div class="actions"><button type="button" class="button" data-action="upload" data-kind="video">导入视频版本</button>
-        <button type="button" class="button" data-action="timeline-full-review">打开完整审查${take ? ` · ${takeCode(take)}` : ''}</button></div>${reviewPanel(project, shot, take)}`;
+      const art = referenceImage(project, shot) ?? (inherited ? referenceImage(project, owner) : undefined);
+      const notice = inherited
+        ? `<p class="meta">二级子镜 · 审查视频与意见继承自 <strong>${escapeHtml(owner.id)}</strong></p>`
+        : '';
+      return `${notice}${reviewVersionInfo(owner, take)}${take && asset ? `<div class="stage timeline-media">${videoPlayer(project, owner, take, asset, art, 'timeline-review-video')}</div>${reviewFrameStatus}` : ''}
+        <div class="actions"><button type="button" class="button" data-action="upload" data-kind="video">${inherited ? `给父镜 ${escapeHtml(owner.id)} 导入视频` : '导入视频版本'}</button>
+        <button type="button" class="button" data-action="timeline-full-review">打开完整审查${take ? ` · ${takeCode(take)}` : ''}</button>
+        ${take ? `<button type="button" class="button button-quiet" data-action="remove-take" data-id="${escapeHtml(take.id)}" data-shot-id="${escapeHtml(owner.id)}">删除此版本</button>` : ''}</div>${reviewPanel(project, shot, take)}`;
     }
     case 'audio': {
       if (!shot) return '<p class="empty-text">先添加分镜。</p>';
       const cue = project.audio.find((item) => item.id === id);
       const asset = cue && assetById(project, cue.asset_id);
       return `${asset ? `<audio controls preload="metadata" src="${escapeHtml(mediaUrl(project, asset.id))}" aria-label="${escapeHtml(asset.name)}"></audio>` : ''}
-        ${audioPanel(project, shot, cue?.id)}
-        <button class="button" type="button" data-action="timeline-full-preview">打开有声预演</button>`;
+        ${audioPanel(project, shot, cue?.id)}`;
     }
     default: return '';
   }
 }
 
-export function timelinePanel(project: Project, target: TimelineTarget, active: Shot | undefined, editors: DraftEditors): string {
+export function timelinePanel(project: Project, target: TimelineTarget, active: Shot | undefined, editors: DraftEditors, libraryCards: LibraryCard[] = []): string {
   return `<aside class="timeline-panel" data-kind="${target.kind}" aria-labelledby="timeline-panel-title">
     <header class="timeline-panel-header"><h2 id="timeline-panel-title" tabindex="-1">${labels[target.kind]}</h2>
       <div class="actions">${target.kind === 'add' ? '' : '<button class="button button-small" type="button" data-action="timeline-add">添加</button>'}
       <button class="button button-small" type="button" data-action="timeline-cancel" hidden>取消修改</button>
       <button class="button button-icon" type="button" data-action="timeline-close" aria-label="关闭详情">×</button></div></header>
     <p class="timeline-panel-error" data-timeline-error role="alert" hidden></p>
-    <div class="timeline-panel-body stack">${content(project, target, active, editors)}</div>
+    <div class="timeline-panel-body stack">${content(project, target, active, editors, libraryCards)}</div>
   </aside>`;
 }

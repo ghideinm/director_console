@@ -1,10 +1,57 @@
+import { HOOK_TARGET_SHOTS } from './project.js';
 import type { Project, Shot, Take, TakeStatus } from './project.js';
+import { hookedCardsSection } from './custom-tracks.js';
 
 export const statuses: Record<TakeStatus, string> = { pending: '待审', approved: '通过', changes_requested: '返工' };
 
 export function escapeHtml(value: string | number): string {
   const escaped: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
   return String(value).replace(/[&<>"']/g, (character) => escaped[character]);
+}
+
+function inlineMd(escaped: string): string {
+  return escaped
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*([^*]+)\*/g, '<em>$1</em>');
+}
+
+/** Lightweight, XSS-safe Markdown renderer for pruned card notes and Hook previews. */
+export function renderMarkdown(source: string): string {
+  const text = source.trim();
+  if (!text) return '';
+  const lines = escapeHtml(text).split(/\r?\n/);
+  const out: string[] = [];
+  let inList = false;
+  const closeList = () => { if (inList) { out.push('</ul>'); inList = false; } };
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    if (!line.trim()) { closeList(); continue; }
+    if (/^---+$/.test(line.trim())) { closeList(); out.push('<hr>'); continue; }
+    const heading = /^(#{1,3})\s+(.+)$/.exec(line);
+    if (heading) {
+      closeList();
+      const level = heading[1]!.length + 2; // h3..h5 inside card
+      out.push(`<h${level}>${inlineMd(heading[2]!)}</h${level}>`);
+      continue;
+    }
+    const bullet = /^[-*]\s+(.+)$/.exec(line);
+    if (bullet) {
+      if (!inList) { out.push('<ul>'); inList = true; }
+      out.push(`<li>${inlineMd(bullet[1]!)}</li>`);
+      continue;
+    }
+    const quote = /^&gt;\s?(.*)$/.exec(line);
+    if (quote) {
+      closeList();
+      out.push(`<blockquote>${inlineMd(quote[1]!)}</blockquote>`);
+      continue;
+    }
+    closeList();
+    out.push(`<p>${inlineMd(line)}</p>`);
+  }
+  closeList();
+  return `<div class="md-body">${out.join('')}</div>`;
 }
 
 export function timecode(milliseconds: number, precise = false): string {
@@ -48,6 +95,5 @@ export function shotDetails(item: Project, shot: Shot): string {
   const draft = item.draft;
   const scene = draft.scenes.find((item) => item.id === shot.scene_id);
   const location = draft.locations.find((item) => item.id === scene?.location_id);
-  const names = shot.character_ids.map((id) => draft.characters.find((item) => item.id === id)?.name ?? `${id}（缺少设定）`);
-  return `<section class="inspector-section">${info('出场人物', names.join('、') || '无')}${info('场景', location?.name ?? '')}${info('画面动作', shot.action)}${info('机位与镜头运动', shot.camera)}</section>`;
+  return `<section class="inspector-section">${info('场景', location?.name ?? '')}${info('画面动作', shot.action)}${info('机位与镜头运动', shot.camera)}${hookedCardsSection(item, HOOK_TARGET_SHOTS, shot.id)}</section>`;
 }

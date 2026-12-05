@@ -67,11 +67,6 @@ export function unchangedShot(base: Project, latest: Project, shotId: string): b
   return base.id === latest.id && !!before && equal(authoredShot(before), authoredShot(findShot(latest, shotId)));
 }
 
-export function unchangedBatch(base: Project, latest: Project, batchId: string): boolean {
-  const before = base.generation_batches.find((batch) => batch.id === batchId);
-  return base.id === latest.id && !!before && equal(before, latest.generation_batches.find((batch) => batch.id === batchId));
-}
-
 function mergeShot(base: Shot | undefined, local: Shot | undefined, latest: Shot | undefined): Shot | null | undefined {
   if (!base || !local || !latest) return mergeRecord(base, local, latest);
   const authored = mergeRecord(authoredShot(base), authoredShot(local), authoredShot(latest));
@@ -141,10 +136,6 @@ export function rebaseChange(base: Project, change: Change, latest: Project): Ch
       const draft = mergeDraft(base.draft, change.draft, latest.draft);
       return draft && { ...change, draft };
     }
-    case 'set_generation_batches': {
-      const batches = mergeList(base.generation_batches, change.batches, latest.generation_batches);
-      return batches && { ...change, batches };
-    }
     case 'set_custom_tracks': {
       const tracks = mergeList(base.custom_tracks, change.tracks, latest.custom_tracks, mergeTrack);
       return tracks && { ...change, tracks };
@@ -184,6 +175,12 @@ export function rebaseChange(base: Project, change: Change, latest: Project): Ch
         return equal(takeIdentity(oldTake), takeIdentity(currentTake)) ? change : null;
       }
       return equal(oldTake, currentTake) && before?.selected_take_id === current?.selected_take_id ? change : null;
+    }
+    case 'set_shot_parent': {
+      const target = findShot(latest, change.shot_id);
+      if (!target) return null;
+      if (change.parent_shot_id && !findShot(latest, change.parent_shot_id)) return null;
+      return change;
     }
     default:
       return null;

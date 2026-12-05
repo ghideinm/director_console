@@ -1,4 +1,5 @@
 mod draft;
+mod library;
 mod media;
 mod project;
 mod server;
@@ -12,10 +13,10 @@ use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
-use media::{ImportOptions, Intake, MAX_UPLOAD_BYTES};
+use media::ImportOptions;
 use project::{
-    Asset, AssetKind, AudioCue, Change, FrameHandoff, GenerationBatch, Project, Scene, Shot, Store,
-    StoreError, Subject,
+    Asset, AssetKind, AudioCue, Change, Character, FrameHandoff, GenerationBatch, Project, Scene,
+    Shot, Store, StoreError, Subject,
 };
 
 #[derive(Parser)]
@@ -137,17 +138,6 @@ async fn main() -> anyhow::Result<()> {
             offset_frames,
             file,
         } => {
-            let name = file
-                .file_name()
-                .and_then(|name| name.to_str())
-                .context("素材缺少文件名")?;
-            let intake = Intake::open(&store, &id)?;
-            let source =
-                fs::File::open(&file).with_context(|| format!("无法读取 {}", file.display()))?;
-            let mut target = fs::File::create(intake.source())?;
-            let size = io::copy(&mut source.take(MAX_UPLOAD_BYTES + 1), &mut target)?;
-            anyhow::ensure!(size <= MAX_UPLOAD_BYTES, "素材超过 512 MB");
-            drop(target);
             let options = ImportOptions {
                 expected_revision: revision,
                 kind: kind.into(),
@@ -155,8 +145,10 @@ async fn main() -> anyhow::Result<()> {
                 offset_frames,
                 custom_track_entry: None,
                 generation_batch_id: batch,
+                character_id: None,
+                character_audio_label: None,
             };
-            print_json(&intake.commit(&store, &id, name, options)?)
+            print_json(&media::import_file(&store, &id, &file, options)?)
         }
     }
 }
@@ -199,7 +191,7 @@ fn generate_draft(store: &Store, id: &str, expected_revision: u64) -> Result<Pro
 }
 
 #[derive(Serialize)]
-struct ShotPacket<'a> {
+pub(crate) struct ShotPacket<'a> {
     project_id: &'a str,
     project_title: &'a str,
     revision: u64,
@@ -208,7 +200,7 @@ struct ShotPacket<'a> {
     shot: &'a Shot,
     scene: &'a Scene,
     location: &'a Subject,
-    characters: Vec<&'a Subject>,
+    characters: Vec<&'a Character>,
     audio: Vec<&'a AudioCue>,
     primary_reference_asset_id: Option<&'a str>,
     media: Vec<ShotAsset<'a>>,
@@ -216,13 +208,13 @@ struct ShotPacket<'a> {
 }
 
 #[derive(Serialize)]
-struct ShotAsset<'a> {
+pub(crate) struct ShotAsset<'a> {
     #[serde(flatten)]
     asset: &'a Asset,
     path: PathBuf,
 }
 
-fn shot_packet<'a>(
+pub(crate) fn shot_packet<'a>(
     project: &'a Project,
     shot_id: &str,
     root: &Path,
@@ -245,7 +237,7 @@ fn shot_packet<'a>(
         .iter()
         .find(|item| item.id == scene.location_id)
         .context("场次缺少场景")?;
-    let characters = project
+    let characters: Vec<_> = project
         .draft
         .characters
         .iter()
@@ -284,6 +276,13 @@ fn shot_packet<'a>(
                 || shot.takes.iter().any(|take| take.asset_id == asset.id)
                 || audio.iter().any(|cue| cue.asset_id == asset.id)
                 || anchor_ids.contains(asset.id.as_str())
+                || characters.iter().any(|character| {
+                    character.image_asset_ids.contains(&asset.id)
+                        || character
+                            .audio_refs
+                            .iter()
+                            .any(|item| item.asset_id == asset.id)
+                })
         })
         .map(|asset| ShotAsset {
             asset,
