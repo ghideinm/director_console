@@ -1,3 +1,5 @@
+use serde_json::{Value, json};
+
 use super::*;
 
 struct TestDirectory(PathBuf);
@@ -20,986 +22,604 @@ impl Drop for TestDirectory {
     }
 }
 
-fn draft() -> Draft {
-    Draft {
-        outline: "停电以后点一盏灯".into(),
-        characters: vec![Character {
-            id: "keeper".into(),
-            name: "值班员".into(),
-            description: "夜班".into(),
-            notes: Vec::new(),
-            image_asset_ids: Vec::new(),
-            audio_refs: Vec::new(),
-            library_card_id: None,
-        }],
-        locations: vec![Subject {
-            id: "station".into(),
-            name: "值班室".into(),
-            description: "雨夜".into(),
-        }],
-        scenes: vec![Scene {
-            id: "A".into(),
-            title: "停电".into(),
-            location_id: "station".into(),
-            description: "突然变暗".into(),
-        }],
-        shots: vec![shot("S01"), shot("S02")],
-    }
+fn change(value: Value) -> Change {
+    serde_json::from_value(value).unwrap()
 }
 
-fn shot(id: &str) -> Shot {
-    Shot {
-        id: id.into(),
-        scene_id: "A".into(),
-        title: "值班员点灯".into(),
-        action: "把灯举到窗边".into(),
-        camera: "固定中景".into(),
-        duration_frames: 96,
-        character_ids: vec!["keeper".into()],
-        reference_requirements: vec!["值班室的窗户".into()],
-        reference_asset_ids: Vec::new(),
-        takes: Vec::new(),
-        selected_take_id: None,
-        transition_in: None,
-        batch_id: None,
-        handoff_from_shot_id: None,
-        handoff_note: String::new(),
-        parent_shot_id: None,
-    }
+fn draft() -> Change {
+    change(json!({
+        "type": "set_draft",
+        "draft": {
+            "outline": "停电以后点一盏灯",
+            "characters": [{ "id": "keeper", "name": "值班员" }, { "id": "guest", "name": "访客" }],
+            "locations": [{ "id": "station", "name": "值班室" }],
+            "scenes": [{ "id": "A", "title": "停电", "location_id": "station" }],
+            "shots": [
+                { "id": "S01", "scene_id": "A", "title": "点灯", "duration_frames": 48, "character_ids": ["keeper"] },
+                { "id": "S02", "scene_id": "A", "title": "敲门", "duration_frames": 24 },
+                { "id": "S03", "scene_id": "A", "title": "开门", "duration_frames": 36, "character_ids": ["keeper", "guest"] }
+            ]
+        }
+    }))
 }
 
 fn project(store: &Store) -> Project {
-    let project = store.create("夜班".into(), "值班员点灯。".into()).unwrap();
+    let created = store.create("夜班".into(), "值班员点灯。".into()).unwrap();
+    store.apply(&created.id, Some(0), vec![draft()]).unwrap()
+}
+
+fn apply(
+    store: &Store,
+    project: &Project,
+    changes: Vec<Value>,
+) -> std::result::Result<Project, StoreError> {
+    store.apply(
+        &project.id,
+        Some(project.revision),
+        changes.into_iter().map(change).collect(),
+    )
+}
+
+fn asset(id: &str, kind: AssetKind) -> Asset {
+    let (extension, content_type, duration_ms) = match kind {
+        AssetKind::Image => ("png", "image/png", None),
+        AssetKind::Audio => ("wav", "audio/wav", Some(1_000)),
+        AssetKind::Video => ("mp4", "video/mp4", Some(3_000)),
+    };
+    Asset {
+        id: id.into(),
+        kind,
+        name: format!("{id}.{extension}"),
+        filename: format!("{id}.{extension}"),
+        content_type: content_type.into(),
+        duration_ms,
+    }
+}
+
+fn add(store: &Store, project: &Project, asset: Asset, attach: Option<Value>) -> Project {
+    let attach = attach.map(|value| serde_json::from_value(value).unwrap());
     store
-        .apply(&project.id, 0, Change::SetDraft { draft: draft() })
+        .apply(
+            &project.id,
+            Some(project.revision),
+            vec![Change::AddAsset { asset, attach }],
+        )
         .unwrap()
 }
 
-fn apply(store: &Store, project: &Project, change: Change) -> Project {
-    store.apply(&project.id, project.revision, change).unwrap()
+fn invalid_message(result: std::result::Result<Project, StoreError>) -> String {
+    match result {
+        Err(StoreError::Invalid(message)) => message,
+        other => panic!("expected an invalid change, got {other:?}"),
+    }
 }
 
 #[test]
-fn invalid_draft_and_stale_editor_leave_project_intact() {
+fn first_draft_moves_shot_cast_onto_the_cast_track() {
+    let directory = TestDirectory::default();
+    let project = project(&directory.store());
+    let cast = project
+        .tracks
+        .iter()
+        .find(|track| track.role == TrackRole::Cast)
+        .unwrap();
+    assert_eq!(cast.entries.len(), 2);
+    let names = |shot| {
+        project
+            .shot_characters(shot)
+            .iter()
+            .map(|c| c.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names("S01"), ["keeper"]);
+    assert!(names("S02").is_empty());
+    assert_eq!(names("S03"), ["keeper", "guest"]);
+}
+
+#[test]
+fn upsert_patches_by_id_and_positions_items() {
     let directory = TestDirectory::default();
     let store = directory.store();
-    let other = directory.store();
     let original = project(&store);
-
-    let mut invalid = original.draft.clone();
-    invalid.shots[0].character_ids.push("missing".into());
-    assert!(matches!(
-        other.apply(
-            &original.id,
-            original.revision,
-            Change::EditDraft { draft: invalid }
-        ),
-        Err(StoreError::Invalid(message)) if message.contains("S01") && message.contains("missing")
-    ));
-
     let updated = apply(
         &store,
         &original,
-        Change::UpdateProject {
-            title: "夜班第二稿".into(),
-            premise: original.premise.clone(),
-        },
+        vec![
+            json!({ "type": "upsert", "collection": "shots", "item": { "id": "S02", "camera": "门外特写" } }),
+            json!({ "type": "upsert", "collection": "shots", "before": "S02",
+                    "item": { "id": "S01b", "scene_id": "A", "title": "灯灭", "duration_frames": 12 } }),
+            json!({ "type": "upsert", "collection": "shots", "item": { "id": "S03", "transition_in": { "kind": "dissolve" } } }),
+        ],
+    )
+    .unwrap();
+    let ids: Vec<_> = updated
+        .draft
+        .shots
+        .iter()
+        .map(|shot| shot.id.as_str())
+        .collect();
+    assert_eq!(ids, ["S01", "S01b", "S02", "S03"]);
+    let s02 = updated.shot("S02").unwrap();
+    assert_eq!(
+        (s02.title.as_str(), s02.camera.as_str(), s02.duration_frames),
+        ("敲门", "门外特写", 24)
+    );
+    assert_eq!(
+        updated
+            .shot("S03")
+            .unwrap()
+            .transition_in
+            .as_ref()
+            .unwrap()
+            .kind,
+        TransitionKind::Dissolve
+    );
+    assert_eq!(
+        updated.revision,
+        original.revision + 1,
+        "one revision for the whole list"
+    );
+
+    let message = invalid_message(apply(
+        &store,
+        &updated,
+        vec![json!({ "type": "reorder_shots", "shot_ids": ["S03", "S02", "S01"] })],
+    ));
+    assert!(message.contains("S01b"), "{message}");
+}
+
+#[test]
+fn removals_leave_no_dangling_references() {
+    let directory = TestDirectory::default();
+    let store = directory.store();
+    let original = project(&store);
+
+    let message = invalid_message(apply(
+        &store,
+        &original,
+        vec![json!({ "type": "remove", "collection": "characters", "id": "guest" })],
+    ));
+    assert!(message.contains("guest"), "{message}");
+
+    let with_span = apply(
+        &store,
+        &original,
+        vec![
+            json!({ "type": "upsert", "collection": "tracks", "item": { "id": "mood", "title": "情绪" } }),
+            json!({ "type": "upsert_track_entry", "track_id": "mood",
+                    "entry": { "id": "dark", "shot_id": "S01", "end_shot_id": "S02", "label": "昏暗" } }),
+        ],
+    )
+    .unwrap();
+    let message = invalid_message(apply(
+        &store,
+        &with_span,
+        vec![json!({ "type": "remove", "collection": "shots", "id": "S02" })],
+    ));
+    assert!(
+        message.contains("dark") && message.contains("S02"),
+        "{message}"
+    );
+
+    let removed = apply(
+        &store,
+        &with_span,
+        vec![json!({ "type": "remove", "collection": "shots", "id": "S03" })],
+    )
+    .unwrap();
+    assert!(removed.shot_characters("S03").is_empty());
+    let cast = removed
+        .tracks
+        .iter()
+        .find(|track| track.role == TrackRole::Cast)
+        .unwrap();
+    assert!(
+        cast.entries.iter().all(|entry| entry.shot_id != "S03"),
+        "single-shot cards go with their shot"
+    );
+
+    let current = store.load(&original.id).unwrap();
+    assert_eq!(current.revision, removed.revision);
+}
+
+#[test]
+fn batches_resolve_ranges_and_reject_invalid_plans_atomically() {
+    let directory = TestDirectory::default();
+    let store = directory.store();
+    let original = project(&store);
+    let planned = apply(
+        &store,
+        &original,
+        vec![
+            json!({ "type": "upsert", "collection": "batches",
+                    "item": { "id": "M01", "segments": [{ "shot_id": "S03" }, { "shot_id": "S01", "note": "接住动作" }] } }),
+            json!({ "type": "upsert", "collection": "batches",
+                    "item": { "id": "M02", "after": "M01", "segments": [{ "shot_id": "S02", "from_frame": 10, "to_frame": 40 }] } }),
+        ],
+    )
+    .unwrap();
+    let m01 = planned.batch("M01").unwrap();
+    assert_eq!(planned.segment_ranges(m01), [(0, 36), (36, 84)]);
+    assert_eq!(planned.batch_of("S01").unwrap().id, "M01");
+    assert_eq!(m01.title, "M01");
+    assert!(planned.batch_ready(m01));
+    assert!(!planned.batch_ready(planned.batch("M02").unwrap()));
+
+    let cases = [
+        (
+            json!({ "id": "M03", "segments": [{ "shot_id": "S01" }] }),
+            "同时属于",
+        ),
+        (
+            json!({ "id": "M02", "segments": [{ "shot_id": "S02", "from_frame": 40, "to_frame": 40 }] }),
+            "无效",
+        ),
+        (json!({ "id": "M01", "after": "M02" }), "循环"),
+        (json!({ "id": "M01", "takes": [] }), "审查"),
+    ];
+    for (item, expected) in cases {
+        let message = invalid_message(apply(
+            &store,
+            &planned,
+            vec![
+                json!({ "type": "update_outline", "outline": "不应保存" }),
+                json!({ "type": "upsert", "collection": "batches", "item": item }),
+            ],
+        ));
+        assert!(message.contains(expected), "{message}");
+    }
+    let current = store.load(&original.id).unwrap();
+    assert_eq!(current.revision, planned.revision);
+    assert_eq!(current.draft.outline, "停电以后点一盏灯");
+}
+
+#[test]
+fn review_happens_on_batch_versions() {
+    let directory = TestDirectory::default();
+    let store = directory.store();
+    let mut current = project(&store);
+    current = apply(
+        &store,
+        &current,
+        vec![json!({ "type": "upsert", "collection": "batches",
+                     "item": { "id": "M01", "segments": [{ "shot_id": "S01" }, { "shot_id": "S02" }] } })],
+    )
+    .unwrap();
+    current = add(
+        &store,
+        &current,
+        asset("v1", AssetKind::Video),
+        Some(json!({ "type": "take", "batch_id": "M01" })),
+    );
+    current = add(
+        &store,
+        &current,
+        asset("v2", AssetKind::Video),
+        Some(json!({ "type": "take", "batch_id": "M01" })),
+    );
+    let takes = &current.batch("M01").unwrap().takes;
+    assert_eq!(
+        takes.iter().map(|take| take.version).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let (first, second) = (takes[0].id.clone(), takes[1].id.clone());
+
+    let message = invalid_message(store.apply(
+        &current.id,
+        None,
+        vec![Change::SelectTake {
+            batch_id: "M01".into(),
+            take_id: Some(first.clone()),
+        }],
+    ));
+    assert!(message.contains("通过"), "{message}");
+
+    let reviewed = store
+        .apply(
+            &current.id,
+            None,
+            vec![
+                Change::AddComment {
+                    batch_id: "M01".into(),
+                    take_id: first.clone(),
+                    at_ms: 1_200,
+                    text: "  手再慢一点 ".into(),
+                    region: Some(ReviewRegion {
+                        left: 100,
+                        top: 200,
+                        right: 4_000,
+                        bottom: 5_000,
+                    }),
+                },
+                Change::SetTakeStatus {
+                    batch_id: "M01".into(),
+                    take_id: second.clone(),
+                    status: TakeStatus::Approved,
+                },
+                Change::SelectTake {
+                    batch_id: "M01".into(),
+                    take_id: Some(second.clone()),
+                },
+            ],
+        )
+        .unwrap();
+    let batch = reviewed.batch("M01").unwrap();
+    assert_eq!(batch.takes[0].comments[0].text, "手再慢一点");
+    assert_eq!(reviewed.approved_take(batch).unwrap().id, second);
+
+    let late = invalid_message(store.apply(
+        &current.id,
+        None,
+        vec![Change::AddComment {
+            batch_id: "M01".into(),
+            take_id: first,
+            at_ms: 3_001,
+            text: "超时".into(),
+            region: None,
+        }],
+    ));
+    assert!(late.contains("时长"), "{late}");
+
+    let reopened = store
+        .apply(
+            &current.id,
+            None,
+            vec![Change::SetTakeStatus {
+                batch_id: "M01".into(),
+                take_id: second,
+                status: TakeStatus::ChangesRequested,
+            }],
+        )
+        .unwrap();
+    assert_eq!(reopened.batch("M01").unwrap().selected_take_id, None);
+}
+
+#[test]
+fn attachments_check_kinds_and_targets() {
+    let directory = TestDirectory::default();
+    let store = directory.store();
+    let mut current = project(&store);
+    current = apply(
+        &store,
+        &current,
+        vec![json!({ "type": "upsert", "collection": "batches", "item": { "id": "M01", "segments": [{ "shot_id": "S01" }] } })],
+    )
+    .unwrap();
+    for (asset, attach) in [
+        (
+            asset("img", AssetKind::Image),
+            json!({ "type": "take", "batch_id": "M01" }),
+        ),
+        (
+            asset("vid", AssetKind::Video),
+            json!({ "type": "batch_head", "batch_id": "M01" }),
+        ),
+        (
+            asset("img", AssetKind::Image),
+            json!({ "type": "take", "batch_id": "missing" }),
+        ),
+    ] {
+        let result = store.apply(
+            &current.id,
+            Some(current.revision),
+            vec![Change::AddAsset {
+                asset,
+                attach: Some(serde_json::from_value(attach).unwrap()),
+            }],
+        );
+        assert!(matches!(result, Err(StoreError::Invalid(_))));
+    }
+    assert!(store.load(&current.id).unwrap().assets.is_empty());
+
+    current = add(
+        &store,
+        &current,
+        asset("ref", AssetKind::Image),
+        Some(
+            json!({ "type": "track_entry", "track_id": "track-cast", "entry": { "id": "cast-S01" } }),
+        ),
+    );
+    let cast = current
+        .tracks
+        .iter()
+        .find(|track| track.role == TrackRole::Cast)
+        .unwrap();
+    let entry = cast
+        .entries
+        .iter()
+        .find(|entry| entry.id == "cast-S01")
+        .unwrap();
+    assert_eq!(entry.image_asset_ids, ["ref"]);
+    assert_eq!(
+        entry.character_ids,
+        ["keeper"],
+        "patching an entry keeps its other fields"
+    );
+}
+
+#[test]
+fn stale_revisions_are_rejected() {
+    let directory = TestDirectory::default();
+    let store = directory.store();
+    let original = project(&store);
+    apply(
+        &store,
+        &original,
+        vec![json!({ "type": "update_project", "title": "夜班二稿" })],
+    )
+    .unwrap();
+    let result = apply(
+        &store,
+        &original,
+        vec![json!({ "type": "update_outline", "outline": "旧稿" })],
     );
     assert!(matches!(
-        other.apply(
-            &original.id,
-            original.revision,
-            Change::EditDraft {
-                draft: original.draft
-            }
-        ),
+        result,
         Err(StoreError::Conflict {
             expected: 1,
             actual: 2
         })
     ));
-
-    let listed = other.list().unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].title, updated.title);
-    assert_eq!(listed[0].revision, updated.revision);
-    assert_eq!(other.load(&updated.id).unwrap().premise, original.premise);
+    assert_eq!(store.load(&original.id).unwrap().title, "夜班二稿");
+    assert_eq!(store.revision(&original.id).unwrap(), 2);
 }
 
-#[test]
-fn invalid_attachment_does_not_register_uploaded_asset() {
-    let directory = TestDirectory::default();
-    let store = directory.store();
-    let original = project(&store);
-
-    let result = store.apply(
-        &original.id,
-        original.revision,
-        Change::AddAsset {
-            asset: Asset {
-                id: "window".into(),
-                kind: AssetKind::Image,
-                name: "窗边的灯".into(),
-                filename: "window.jpg".into(),
-                content_type: "image/jpeg".into(),
-                duration_ms: None,
-            },
-            attach: Some(Attach::Take {
-                shot_id: "S01".into(),
-            }),
-        },
-    );
-
-    assert!(matches!(result, Err(StoreError::Invalid(_))));
-    let current = store.load(&original.id).unwrap();
-    assert_eq!(current.revision, original.revision);
-    assert!(current.assets.is_empty());
-    assert!(current.draft.shots[0].takes.is_empty());
-}
-
-#[test]
-fn primary_reference_preserves_other_order_and_survives_reopen() {
-    let directory = TestDirectory::default();
-    let store = directory.store();
-    let mut current = project(&store);
-    for id in ["a", "b", "c", "unattached"] {
-        current = apply(
-            &store,
-            &current,
-            Change::AddAsset {
-                asset: Asset {
-                    id: id.into(),
-                    kind: AssetKind::Image,
-                    name: format!("{id}.png"),
-                    filename: format!("{id}.png"),
-                    content_type: "image/png".into(),
-                    duration_ms: None,
-                },
-                attach: (id != "unattached").then(|| Attach::Reference {
-                    shot_id: "S01".into(),
-                }),
-            },
-        );
-    }
-    current = apply(
-        &store,
-        &current,
-        Change::AddAsset {
-            asset: Asset {
-                id: "sound".into(),
-                kind: AssetKind::Audio,
-                name: "sound.wav".into(),
-                filename: "sound.wav".into(),
-                content_type: "audio/wav".into(),
-                duration_ms: Some(1000),
-            },
-            attach: None,
-        },
-    );
-    let choose = |asset| {
-        serde_json::from_value(serde_json::json!({
-            "type": "set_primary_reference",
-            "shot_id": "S01",
-            "asset_id": asset
-        }))
-        .unwrap()
+/// A version 1 document with every legacy structure the migration has to carry over.
+fn legacy_document() -> Value {
+    let shot = |id: &str, extra: Value| {
+        let mut shot = json!({
+            "id": id, "scene_id": "A", "title": id, "action": "", "camera": "", "duration_frames": 24,
+            "character_ids": [], "reference_requirements": [], "reference_asset_ids": [], "takes": [],
+            "selected_take_id": null
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            shot[key] = value.clone();
+        }
+        shot
     };
-    for (asset, reason) in [("unattached", "未关联"), ("sound", "类型与用途不匹配")] {
-        assert!(matches!(
-            store.apply(&current.id, current.revision, choose(asset)),
-            Err(StoreError::Invalid(message)) if message.contains(reason)
-        ));
-    }
-    let unchanged = store.load(&current.id).unwrap();
-    assert_eq!(unchanged.revision, current.revision);
-    assert_eq!(
-        unchanged.draft.shots[0].reference_asset_ids,
-        ["a", "b", "c"]
-    );
-
-    current = apply(&store, &current, choose("c"));
-    current = apply(&store, &current, choose("c"));
-    assert_eq!(current.draft.shots[0].reference_asset_ids, ["c", "a", "b"]);
-    let mut draft = current.draft.clone();
-    draft.shots.swap(0, 1);
-    draft.shots[1].reference_asset_ids.reverse();
-    apply(&store, &current, Change::EditDraft { draft });
-    let reopened = directory.store().load(&current.id).unwrap();
-    assert_eq!(reopened.draft.shots[1].id, "S01");
-    assert_eq!(reopened.draft.shots[1].reference_asset_ids, ["c", "a", "b"]);
-
-    let fallback = apply(
-        &store,
-        &reopened,
-        Change::RemoveReference {
-            shot_id: "S01".into(),
-            asset_id: "c".into(),
+    let take = |id: &str, asset: &str, status: &str, comment_ms: u64| {
+        json!({ "id": id, "asset_id": asset, "version": 1, "status": status,
+                "comments": [{ "id": format!("c-{id}"), "at_ms": comment_ms, "text": "注意手" }] })
+    };
+    json!({
+        "id": "00000000-0000-4000-8000-000000000000", "revision": 7, "title": "旧项目", "premise": "", "fps": 24,
+        "draft": {
+            "outline": "",
+            "characters": [{ "id": "keeper", "name": "值班员", "description": "" }],
+            "locations": [{ "id": "station", "name": "值班室", "description": "" }],
+            "scenes": [{ "id": "A", "title": "停电", "location_id": "station", "description": "" }],
+            "shots": [
+                shot("S01", json!({ "batch_id": "M01", "character_ids": ["keeper"], "reference_asset_ids": ["r1"],
+                                    "takes": [take("t1", "v1", "approved", 500)], "selected_take_id": "t1" })),
+                shot("S02", json!({ "transition_in": { "kind": "frame_chain", "note": "" } })),
+                shot("S03", json!({ "batch_id": "M01", "handoff_from_shot_id": "S01", "handoff_note": "接住动作" })),
+                shot("S04", json!({ "handoff_from_shot_id": "S03", "takes": [take("t2", "v2", "pending", 100)] })),
+            ]
         },
-    );
-    assert_eq!(fallback.draft.shots[1].reference_asset_ids, ["a", "b"]);
-}
-
-#[test]
-fn cue_keeps_shot_anchor_when_draft_is_reordered_and_retimed() {
-    let directory = TestDirectory::default();
-    let store = directory.store();
-    let original = project(&store);
-    let with_cue = apply(
-        &store,
-        &original,
-        Change::AddAsset {
-            asset: Asset {
-                id: "rain".into(),
-                kind: AssetKind::Audio,
-                name: "雨声".into(),
-                filename: "rain.wav".into(),
-                content_type: "audio/wav".into(),
-                duration_ms: Some(4_000),
-            },
-            attach: Some(Attach::Audio {
-                shot_id: "S01".into(),
-                offset_frames: 12,
-            }),
-        },
-    );
-
-    let mut reordered = with_cue.draft.clone();
-    reordered.shots.swap(0, 1);
-    reordered.shots[0].duration_frames = 72;
-    let reordered = apply(&store, &with_cue, Change::EditDraft { draft: reordered });
-    assert_eq!(reordered.draft.shots[1].id, "S01");
-    assert_eq!(reordered.audio[0].shot_id, "S01");
-    assert_eq!(reordered.audio[0].offset_frames, 12);
-
-    let mut too_short = reordered.draft.clone();
-    too_short.shots[1].duration_frames = 12;
-    assert!(matches!(
-        store.apply(
-            &reordered.id,
-            reordered.revision,
-            Change::EditDraft { draft: too_short }
-        ),
-        Err(StoreError::Invalid(_))
-    ));
-    assert_eq!(
-        store.load(&reordered.id).unwrap().revision,
-        reordered.revision
-    );
-}
-
-#[test]
-fn review_versions_and_comments_survive_draft_edit_and_reopen() {
-    let directory = TestDirectory::default();
-    let store = directory.store();
-    let mut project = project(&store);
-
-    for label in ["draft", "revision"] {
-        project = apply(
-            &store,
-            &project,
-            Change::AddAsset {
-                asset: Asset {
-                    id: label.into(),
-                    kind: AssetKind::Video,
-                    name: format!("{label}.mp4"),
-                    filename: format!("{label}.mp4"),
-                    content_type: "video/mp4".into(),
-                    duration_ms: Some(4_000),
-                },
-                attach: Some(Attach::Take {
-                    shot_id: "S01".into(),
-                }),
-            },
-        );
-    }
-
-    let first_id = project.draft.shots[0].takes[0].id.clone();
-    let second_id = project.draft.shots[0].takes[1].id.clone();
-    project = apply(
-        &store,
-        &project,
-        Change::AddComment {
-            shot_id: "S01".into(),
-            take_id: first_id,
-            at_ms: 2_250,
-            text: "请保留开灯时的停顿".into(),
-            region: None,
-        },
-    );
-    project = apply(
-        &store,
-        &project,
-        Change::SetTakeStatus {
-            shot_id: "S01".into(),
-            take_id: second_id.clone(),
-            status: TakeStatus::Approved,
-        },
-    );
-    project = apply(
-        &store,
-        &project,
-        Change::SelectTake {
-            shot_id: "S01".into(),
-            take_id: second_id.clone(),
-        },
-    );
-
-    let mut edited = project.draft.clone();
-    edited.shots[0].title = "备用灯".into();
-    edited.shots[0].takes.clear();
-    edited.shots[0].selected_take_id = None;
-    apply(&store, &project, Change::EditDraft { draft: edited });
-    let reopened = directory.store().load(&project.id).unwrap();
-    let shot = &reopened.draft.shots[0];
-
-    assert_eq!(shot.title, "备用灯");
-    assert_eq!(shot.selected_take_id.as_deref(), Some(second_id.as_str()));
-    assert_eq!(shot.takes[0].comments[0].at_ms, 2_250);
-    assert_eq!(shot.takes[1].version, 2);
-    assert!(shot.takes[1].comments.is_empty());
-}
-
-fn shared_clip_batch() -> GenerationBatch {
-    serde_json::from_value(serde_json::json!({
-        "id": "batch",
-        "title": "共用视频",
-        "mode": "shared_clip",
-        "segments": [
-            {"shot_id": "S01", "from_frame": 24, "to_frame": 48},
-            {"shot_id": "S02", "from_frame": 60, "to_frame": 120}
+        "assets": [
+            { "id": "r1", "kind": "image", "name": "r1.png", "filename": "r1.png", "content_type": "image/png", "duration_ms": null },
+            { "id": "r2", "kind": "image", "name": "r2.png", "filename": "r2.png", "content_type": "image/png", "duration_ms": null },
+            { "id": "a1", "kind": "audio", "name": "a1.wav", "filename": "a1.wav", "content_type": "audio/wav", "duration_ms": 900 },
+            { "id": "v1", "kind": "video", "name": "v1.mp4", "filename": "v1.mp4", "content_type": "video/mp4", "duration_ms": 2000 },
+            { "id": "v2", "kind": "video", "name": "v2.mp4", "filename": "v2.mp4", "content_type": "video/mp4", "duration_ms": 2000 }
+        ],
+        "audio": [{ "id": "cue1", "asset_id": "a1", "shot_id": "S02", "offset_frames": 3 }],
+        "custom_tracks": [
+            { "id": "track-story", "title": "剧情", "modules": ["text"], "entries": [] },
+            { "id": "track-env", "title": "环境参考", "modules": ["image", "hook"], "hook_target_track_id": "__shots__",
+              "entries": [{ "shot_id": "S01", "label": "窗", "offset_frames": null, "image_asset_id": "r2" }] },
+            { "id": "track-ref", "title": "参考图", "modules": ["image", "hook"], "entries": [] }
         ]
-    }))
-    .unwrap()
-}
-
-fn shared_clip_ranges() -> Vec<SourceRange> {
-    [(24, 48, 1000, 2000), (60, 120, 2500, 5000)]
-        .into_iter()
-        .map(|(from_frame, to_frame, start_ms, end_ms)| SourceRange {
-            batch_id: "batch".into(),
-            from_frame,
-            to_frame,
-            start_ms,
-            end_ms,
-        })
-        .collect()
-}
-
-fn attach_video(id: &str, attach: Attach) -> Change {
-    Change::AddAsset {
-        asset: Asset {
-            id: id.into(),
-            kind: AssetKind::Video,
-            name: format!("{id}.mp4"),
-            filename: format!("{id}.mp4"),
-            content_type: "video/mp4".into(),
-            duration_ms: Some(5000),
-        },
-        attach: Some(attach),
-    }
+    })
 }
 
 #[test]
-fn review_rectangles_persist_and_invalid_regions_do_not_write() {
-    let directory = TestDirectory::default();
-    let store = directory.store();
-    let initial = project(&store);
-    let mut current = apply(
-        &store,
-        &initial,
-        attach_video(
-            "preview",
-            Attach::Take {
-                shot_id: "S01".into(),
-            },
-        ),
-    );
-    let take_id = current.draft.shots[0].takes[0].id.clone();
-    let legacy = serde_json::from_value(serde_json::json!({
-        "type": "add_comment",
-        "shot_id": "S01",
-        "take_id": take_id,
-        "at_ms": 0,
-        "text": "镜头备注"
-    }))
-    .unwrap();
-    current = apply(&store, &current, legacy);
-    let valid = ReviewRegion {
-        left: 0,
-        top: 2_000,
-        right: 10_000,
-        bottom: 10_000,
-    };
-    let comment = |region| Change::AddComment {
-        shot_id: "S01".into(),
-        take_id: take_id.clone(),
-        at_ms: 2_300,
-        text: "检查这块画面".into(),
-        region: Some(region),
-    };
-    for (region, reason) in [
-        (
-            ReviewRegion {
-                right: 10_001,
-                ..valid
-            },
-            "超出画面",
-        ),
-        (ReviewRegion { right: 0, ..valid }, "宽度和高度"),
-        (
-            ReviewRegion {
-                bottom: 1_999,
-                ..valid
-            },
-            "宽度和高度",
-        ),
-    ] {
-        assert!(matches!(
-            store.apply(&current.id, current.revision, comment(region)),
-            Err(StoreError::Invalid(message)) if message.contains(reason)
-        ));
-    }
-    let unchanged = store.load(&current.id).unwrap();
-    assert_eq!(unchanged.revision, current.revision);
-    assert_eq!(unchanged.draft.shots[0].takes[0].comments.len(), 1);
+fn legacy_documents_upgrade_to_batches_and_tracks() {
+    let mut document = legacy_document();
+    migrate::upgrade(&mut document).unwrap();
+    let project: Project = serde_json::from_value(document).unwrap();
+    project.validate().unwrap();
+    assert_eq!(project.schema_version, 2);
 
-    apply(&store, &current, comment(valid));
-    let reopened = directory.store().load(&current.id).unwrap();
-    let comments = &reopened.draft.shots[0].takes[0].comments;
-    assert_eq!(comments.len(), 2);
-    assert_eq!(comments[1].at_ms, 2_300);
-    assert_eq!(comments[1].region, Some(valid));
-    assert!(comments[0].region.is_none());
-    assert!(
-        serde_json::to_value(&comments[0])
-            .unwrap()
-            .get("region")
-            .is_none()
-    );
-}
-
-#[test]
-fn shared_video_creates_pending_takes_with_immutable_ranges_and_relative_notes() {
-    let directory = TestDirectory::default();
-    let store = directory.store();
-    let mut current = project(&store);
-    current = apply(
-        &store,
-        &current,
-        Change::SetGenerationBatches {
-            batches: vec![shared_clip_batch()],
-        },
-    );
-    current = apply(
-        &store,
-        &current,
-        attach_video(
-            "ordinary",
-            Attach::Take {
-                shot_id: "S01".into(),
-            },
-        ),
-    );
-    current = apply(
-        &store,
-        &current,
-        attach_video(
-            "source",
-            Attach::SharedClip {
-                batch_id: "batch".into(),
-                ranges: shared_clip_ranges(),
-            },
-        ),
-    );
-    let ordinary = &current.draft.shots[0].takes[0];
-    assert!(ordinary.source_range.is_none());
-    assert_eq!(ordinary.duration_ms(&current.assets[0]), Some(5000));
-    let mut old_take = serde_json::to_value(ordinary).unwrap();
-    old_take.as_object_mut().unwrap().remove("source_range");
-    let old_take: Take = serde_json::from_value(old_take).unwrap();
-    assert_eq!(old_take.duration_ms(&current.assets[0]), Some(5000));
-    let first = &current.draft.shots[0].takes[1];
-    let second = &current.draft.shots[1].takes[0];
-    assert_eq!((first.version, second.version), (2, 1));
-    assert_eq!(first.status, TakeStatus::Pending);
-    assert_eq!(second.status, TakeStatus::Pending);
-    assert_eq!(first.asset_id, "source");
-    assert_eq!(second.asset_id, "source");
-    assert_eq!(current.assets.len(), 2);
-    assert_eq!(first.duration_ms(&current.assets[1]), Some(1000));
-    assert_eq!(second.duration_ms(&current.assets[1]), Some(2500));
-
-    let first_id = first.id.clone();
-    let comment = |at_ms| Change::AddComment {
-        shot_id: "S01".into(),
-        take_id: first_id.clone(),
-        at_ms,
-        text: "注意这段".into(),
-        region: None,
-    };
-    assert!(matches!(
-        store.apply(&current.id, current.revision, comment(1000)),
-        Err(StoreError::Invalid(message)) if message.contains("共用视频片段")
-    ));
-    current = apply(&store, &current, comment(999));
-    let mut edited = shared_clip_batch();
-    edited.segments[0].from_frame = 0;
-    current = apply(
-        &store,
-        &current,
-        Change::SetGenerationBatches {
-            batches: vec![edited],
-        },
-    );
-    let mut draft = current.draft.clone();
-    draft.shots.swap(0, 1);
-    current = apply(&store, &current, Change::EditDraft { draft });
-    apply(
-        &store,
-        &current,
-        Change::SetGenerationBatches { batches: vec![] },
-    );
-    let reopened = directory.store().load(&current.id).unwrap();
-    let take = &reopened.draft.shots[1].takes[1];
-    let range = take.source_range.as_ref().unwrap();
+    let m01 = project.batch("M01").unwrap();
+    let order: Vec<_> = m01
+        .segments
+        .iter()
+        .map(|segment| segment.shot_id.as_str())
+        .collect();
+    assert_eq!(order, ["S01", "S03"]);
+    assert_eq!(m01.segments[1].note, "接住动作");
+    assert_eq!(project.approved_take(m01).unwrap().asset_id, "v1");
+    let own = project.batch_of("S04").unwrap();
+    assert_eq!(own.id, "B-S04");
     assert_eq!(
-        (
-            range.batch_id.as_str(),
-            range.from_frame,
-            range.to_frame,
-            range.start_ms,
-            range.end_ms
-        ),
-        ("batch", 24, 48, 1000, 2000)
+        own.after.as_deref(),
+        Some("M01"),
+        "a cross-batch handoff becomes a batch handoff"
     );
-    assert_eq!(take.comments[0].at_ms, 999);
-    assert!(reopened.draft.shots[0].takes[0].comments.is_empty());
-}
+    assert_eq!(own.takes[0].comments[0].at_ms, 100);
+    assert!(project.batch_of("S02").is_none());
 
-#[test]
-fn invalid_shared_clip_never_registers_asset_or_partial_takes() {
-    let directory = TestDirectory::default();
-    let store = directory.store();
-    let initial = project(&store);
-    let mut chain = shared_clip_batch();
-    chain.id = "chain".into();
-    chain.mode = GenerationMode::FrameChain;
-    let current = apply(
-        &store,
-        &initial,
-        Change::SetGenerationBatches {
-            batches: vec![shared_clip_batch(), chain],
-        },
-    );
-    let mut overlap = shared_clip_ranges();
-    overlap[1].start_ms = 1999;
-    let mut out_of_bounds = shared_clip_ranges();
-    out_of_bounds[1].end_ms = 5001;
-    let mut mismatched = shared_clip_ranges();
-    mismatched[1].from_frame = 61;
-    let mut wrong_batch = shared_clip_ranges();
-    wrong_batch[1].batch_id = "other".into();
-
-    for (batch, ranges) in [
-        ("missing", shared_clip_ranges()),
-        ("chain", shared_clip_ranges()),
-        ("batch", vec![]),
-        ("batch", overlap),
-        ("batch", out_of_bounds),
-        ("batch", mismatched),
-        ("batch", wrong_batch),
-    ] {
-        assert!(matches!(
-            store.apply(
-                &current.id,
-                current.revision,
-                attach_video(
-                    "rejected",
-                    Attach::SharedClip {
-                        batch_id: batch.into(),
-                        ranges
-                    }
-                )
-            ),
-            Err(StoreError::Invalid(_))
-        ));
-    }
-    let reopened = store.load(&current.id).unwrap();
-    assert_eq!(reopened.revision, current.revision);
-    assert!(reopened.assets.is_empty());
-    assert!(
-        reopened
-            .draft
-            .shots
+    assert_eq!(project.shot_characters("S01")[0].id, "keeper");
+    assert_eq!(project.shot_references("S01"), ["r1"]);
+    let env = project
+        .tracks
+        .iter()
+        .find(|track| track.id == "track-env")
+        .unwrap();
+    assert!(env.show_in_shot_detail);
+    assert_eq!(env.entries[0].id, "S01");
+    assert_eq!(env.entries[0].image_asset_ids, ["r2"]);
+    assert_eq!(
+        project
+            .tracks
             .iter()
-            .all(|shot| shot.takes.is_empty())
-    );
-}
-
-#[test]
-fn old_projects_default_to_no_generation_batches_or_custom_tracks() {
-    let directory = TestDirectory::default();
-    let store = directory.store();
-    let initial = project(&store);
-    let mut old_document = serde_json::to_value(&initial).unwrap();
-    let fields = old_document.as_object_mut().unwrap();
-    fields.remove("generation_batches");
-    fields.remove("custom_tracks");
-    store
-        .connection(&initial.id)
-        .unwrap()
-        .execute(
-            "UPDATE project SET document = ?1 WHERE singleton = 1",
-            [old_document.to_string()],
-        )
-        .unwrap();
-
-    let loaded = store.load(&initial.id).unwrap();
-    assert!(loaded.generation_batches.is_empty());
-    assert!(loaded.custom_tracks.is_empty());
-    assert_eq!(loaded.revision, initial.revision);
-}
-
-#[test]
-fn custom_tracks_remain_project_local_and_survive_reopen_and_shot_removal() {
-    let directory = TestDirectory::default();
-    let store = directory.store();
-    let initial = project(&store);
-    let independent = project(&store);
-    let change = serde_json::from_value(serde_json::json!({
-        "type": "set_custom_tracks",
-        "tracks": [
-            {
-                "id": "lighting",
-                "title": " 灯光核对 ",
-                "entries": [{"shot_id": "S01", "label": " 开灯 "}]
-            },
-            {"id": "lighting2", "title": "灯光核对", "entries": []}
-        ]
-    }))
-    .unwrap();
-    let saved = apply(&store, &initial, change);
-    let reopened = directory.store().load(&saved.id).unwrap();
-    assert_eq!(reopened.custom_tracks[0].title, "灯光核对");
-    assert_eq!(reopened.custom_tracks[0].entries[0].label, "开灯");
-    assert_eq!(reopened.custom_tracks[0].entries[0].id, "S01");
-    assert!(reopened.custom_tracks[0].entries[0].offset_frames.is_none());
-    assert!(reopened.custom_tracks[1].entries.is_empty());
-    assert!(
-        store
-            .load(&independent.id)
+            .find(|track| track.id == "track-story")
             .unwrap()
-            .custom_tracks
-            .is_empty()
+            .role,
+        TrackRole::Story
     );
-
-    let mut draft = reopened.draft.clone();
-    draft.shots.retain(|shot| shot.id != "S01");
-    let updated = apply(&store, &reopened, Change::EditDraft { draft });
-    assert_eq!(updated.custom_tracks[0].id, "lighting");
-    assert!(updated.custom_tracks[0].entries.is_empty());
-    assert_eq!(updated.custom_tracks[1].id, "lighting2");
-}
-
-#[test]
-fn invalid_custom_tracks_do_not_replace_saved_tracks() {
-    let directory = TestDirectory::default();
-    let store = directory.store();
-    let initial = project(&store);
-    let saved = apply(
-        &store,
-        &initial,
-        Change::SetCustomTracks {
-            tracks: vec![CustomTrack {
-                id: "lighting".into(),
-                title: "灯光".into(),
-                modules: vec![TrackModule::Image, TrackModule::Text],
-                hook_target_track_id: None,
-                entries: Vec::new(),
-            }],
-        },
-    );
-    let invalid_tracks = [
-        (
-            serde_json::json!([{"id": "missing", "title": "缺失关联", "entries": [{"shot_id": "unknown"}]}]),
-            "不存在",
-        ),
-        (
-            serde_json::json!([{"id": "repeat", "title": "重复关联", "entries": [{"shot_id": "S01"}, {"shot_id": "S01"}]}]),
-            "ID S01 重复",
-        ),
-        (
-            serde_json::json!([{"id": "same", "title": "轨道一"}, {"id": "same", "title": "轨道二"}]),
-            "ID same 重复",
-        ),
-        (
-            serde_json::json!([{"id": "no-title", "title": "  "}]),
-            "名称不能为空",
-        ),
-    ];
-    for (tracks, reason) in invalid_tracks {
-        let change = serde_json::from_value(serde_json::json!({
-            "type": "set_custom_tracks",
-            "tracks": tracks
-        }))
+    let sound = project
+        .tracks
+        .iter()
+        .find(|track| track.id == "track-audio")
         .unwrap();
-        assert!(matches!(
-            store.apply(&saved.id, saved.revision, change),
-            Err(StoreError::Invalid(message)) if message.contains(reason)
-        ));
-    }
-
-    let reopened = store.load(&saved.id).unwrap();
-    assert_eq!(reopened.revision, saved.revision);
-    assert_eq!(reopened.custom_tracks[0].id, "lighting");
-}
-
-#[test]
-fn custom_track_supports_multiple_frame_points_and_protects_their_offsets() {
-    let directory = TestDirectory::default();
-    let store = directory.store();
-    let initial = project(&store);
-    let change = serde_json::from_value(serde_json::json!({
-        "type": "set_custom_tracks",
-        "tracks": [{"id": "lighting", "title": "灯光", "entries": [
-            {"id": "range", "shot_id": "S01", "offset_frames": null},
-            {"id": "head", "shot_id": "S01", "offset_frames": 0},
-            {"id": "tail", "shot_id": "S01", "offset_frames": 95}
-        ]}]
-    }))
-    .unwrap();
-    let saved = apply(&store, &initial, change);
-    let mut draft = saved.draft.clone();
-    draft.shots.swap(0, 1);
-    let reordered = apply(&store, &saved, Change::EditDraft { draft });
-    let entries = &reordered.custom_tracks[0].entries;
-    assert_eq!(entries.len(), 3);
-    assert_eq!(entries[2].id, "tail");
-    assert_eq!(entries[2].shot_id, "S01");
-    assert_eq!(entries[2].offset_frames, Some(95));
-
-    let mut shortened = reordered.draft.clone();
-    shortened.shots[1].duration_frames = 95;
-    assert!(matches!(
-        store.apply(
-            &reordered.id,
-            reordered.revision,
-            Change::EditDraft { draft: shortened }
-        ),
-        Err(StoreError::Invalid(message)) if message.contains("S01") && message.contains("tail")
-    ));
+    assert_eq!(sound.entries[0].offset_frames, Some(3));
     assert_eq!(
-        store.load(&reordered.id).unwrap().revision,
-        reordered.revision
+        project
+            .shot("S02")
+            .unwrap()
+            .transition_in
+            .as_ref()
+            .unwrap()
+            .kind,
+        TransitionKind::Cut
     );
 }
 
+/// Upgrades copies of real project databases: `DIRECTOR_MIGRATION_SAMPLES=<data dir> cargo test -- --ignored`.
 #[test]
-fn attaching_custom_track_image_upserts_marker_and_rolls_back_bad_targets() {
-    let directory = TestDirectory::default();
-    let store = directory.store();
-    let initial = project(&store);
-    let mut current = apply(
-        &store,
-        &initial,
-        Change::SetCustomTracks {
-            tracks: vec![CustomTrack {
-                id: "lighting".into(),
-                title: "灯光".into(),
-                modules: vec![TrackModule::Image, TrackModule::Text],
-                hook_target_track_id: None,
-                entries: Vec::new(),
-            }],
-        },
-    );
-    let attach = |asset_id: &str, track_id: &str, offset_frames: u32| Change::AddAsset {
-        asset: Asset {
-            id: asset_id.into(),
-            kind: AssetKind::Image,
-            name: format!("{asset_id}.png"),
-            filename: format!("{asset_id}.png"),
-            content_type: "image/png".into(),
-            duration_ms: None,
-        },
-        attach: Some(Attach::CustomTrackImage {
-            track_id: track_id.into(),
-            entry: CustomTrackEntry {
-                id: "marker".into(),
-                shot_id: "S01".into(),
-                end_shot_id: None,
-                label: " 点灯 ".into(),
-                offset_frames: Some(offset_frames),
-                image_asset_id: Some("request-supplied-id".into()),
-                image_asset_ids: Vec::new(),
-                audio_asset_ids: Vec::new(),
-                video_asset_ids: Vec::new(),
-                character_ids: Vec::new(),
-                notes: Vec::new(),
-            },
-        }),
+#[ignore]
+fn real_projects_upgrade_and_validate() {
+    let Ok(source) = std::env::var("DIRECTOR_MIGRATION_SAMPLES") else {
+        return;
     };
-
-    for (track, offset) in [("missing", 5), ("lighting", 96)] {
-        assert!(matches!(
-            store.apply(&current.id, current.revision, attach("bad", track, offset)),
-            Err(StoreError::Invalid(_))
-        ));
+    let directory = TestDirectory::default();
+    fs::create_dir_all(&directory.0).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let path = entry.unwrap().path();
+        let database = path.join(DATABASE);
+        if database.is_file() {
+            let target = directory.0.join(path.file_name().unwrap());
+            fs::create_dir_all(&target).unwrap();
+            fs::copy(database, target.join(DATABASE)).unwrap();
+        }
     }
-    assert!(store.load(&current.id).unwrap().assets.is_empty());
-
-    current = apply(&store, &current, attach("older", "lighting", 5));
-    current = apply(&store, &current, attach("newer", "lighting", 6));
-    let entries = &current.custom_tracks[0].entries;
-    assert_eq!(current.assets.len(), 2);
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].id, "marker");
-    assert_eq!(entries[0].label, "点灯");
-    assert_eq!(entries[0].offset_frames, Some(6));
-    assert_eq!(entries[0].image_asset_id.as_deref(), Some("newer"));
-}
-
-#[test]
-fn generation_order_and_shared_clip_windows_survive_draft_edits() {
-    let directory = TestDirectory::default();
     let store = directory.store();
-    let mut current = project(&store);
-    let mut draft = current.draft.clone();
-    draft.shots.push(shot("S03"));
-    current = apply(&store, &current, Change::EditDraft { draft });
-    current = apply(
-        &store,
-        &current,
-        Change::AddAsset {
-            asset: Asset {
-                id: "anchor".into(),
-                kind: AssetKind::Image,
-                name: "接力参考图".into(),
-                filename: "anchor.png".into(),
-                content_type: "image/png".into(),
-                duration_ms: None,
-            },
-            attach: None,
-        },
-    );
-
-    let change = serde_json::from_value(serde_json::json!({
-        "type": "set_generation_batches",
-        "batches": [
-            {
-                "id": "chain",
-                "title": "首尾帧接力",
-                "mode": "frame_chain",
-                "segments": [
-                    {"shot_id": "S01", "from_frame": 0, "to_frame": 24},
-                    {"shot_id": "S03", "from_frame": 0, "to_frame": 48}
-                ],
-                "handoffs": [{"before": "S01", "after": "S03", "tail_asset_id": "anchor"}]
-            },
-            {
-                "id": "trial",
-                "title": "共用生成试验",
-                "mode": "shared_clip",
-                "trial": true,
-                "segments": [
-                    {"shot_id": "S01", "from_frame": 0, "to_frame": 24},
-                    {"shot_id": "S02", "from_frame": 24, "to_frame": 72}
-                ]
-            }
-        ]
-    }))
-    .unwrap();
-    current = apply(&store, &current, change);
-    let mut draft = current.draft.clone();
-    draft.shots.swap(0, 1);
-    apply(&store, &current, Change::EditDraft { draft });
-
-    let reopened = directory.store().load(&current.id).unwrap();
-    let batches = &reopened.generation_batches;
-    assert_eq!(reopened.draft.shots[0].id, "S02");
-    assert_eq!(batches[0].segments[0].shot_id, "S01");
-    assert_eq!(batches[0].segments[1].shot_id, "S03");
-    assert!(!batches[0].trial);
-    assert_eq!(
-        batches[0].handoffs[0].anchor_ids().collect::<Vec<_>>(),
-        ["anchor"]
-    );
-    assert!(batches[1].trial && batches[1].handoffs.is_empty());
-    assert_eq!(batches[1].segments[1].from_frame, 24);
-
-    let mut draft = reopened.draft.clone();
-    draft.shots.retain(|shot| shot.id != "S03");
-    assert!(matches!(
-        store.apply(&reopened.id, reopened.revision, Change::EditDraft { draft }),
-        Err(StoreError::Invalid(message)) if message.contains("S03") && message.contains("chain")
-    ));
-}
-
-#[test]
-fn generation_batches_reject_invalid_ranges_edges_and_anchors_atomically() {
-    let directory = TestDirectory::default();
-    let store = directory.store();
-    let initial = project(&store);
-    let existing = apply(
-        &store,
-        &initial,
-        Change::AddAsset {
-            asset: Asset {
-                id: "audio".into(),
-                kind: AssetKind::Audio,
-                name: "声音".into(),
-                filename: "anchor.wav".into(),
-                content_type: "audio/wav".into(),
-                duration_ms: Some(1_000),
-            },
-            attach: None,
-        },
-    );
-    let common = serde_json::json!({
-        "id": "batch",
-        "title": "生成批次",
-        "mode": "shared_clip",
-        "segments": [
-            {"shot_id": "S01", "from_frame": 0, "to_frame": 24},
-            {"shot_id": "S02", "from_frame": 24, "to_frame": 48}
-        ]
-    });
-    let reject = |batch, reason: &str| {
-        let change = serde_json::from_value(serde_json::json!({
-            "type": "set_generation_batches",
-            "batches": [batch]
-        }))
-        .unwrap();
-        assert!(matches!(
-            store.apply(&existing.id, existing.revision, change),
-            Err(StoreError::Invalid(message)) if message.contains(reason)
-        ));
-    };
-
-    let mut overlapping = common.clone();
-    overlapping["segments"][1]["from_frame"] = 23.into();
-    reject(overlapping, "重叠");
-
-    let mut missing = common.clone();
-    missing["segments"][1]["shot_id"] = "unknown".into();
-    reject(missing, "unknown");
-
-    let mut duplicate = common.clone();
-    duplicate["segments"][1]["shot_id"] = "S01".into();
-    reject(duplicate, "重复");
-
-    let mut invalid_edge = common.clone();
-    invalid_edge["mode"] = "frame_chain".into();
-    invalid_edge["handoffs"] = serde_json::json!([{"before": "S02", "after": "S01"}]);
-    reject(invalid_edge, "按生成顺序相邻");
-
-    let mut wrong_anchor = common;
-    wrong_anchor["mode"] = "frame_chain".into();
-    wrong_anchor["handoffs"] = serde_json::json!([
-        {"before": "S01", "after": "S02", "head_asset_id": "audio"}
-    ]);
-    reject(wrong_anchor, "类型与用途不匹配");
-
-    let after = store.load(&existing.id).unwrap();
-    assert_eq!(after.revision, existing.revision);
-    assert!(after.generation_batches.is_empty());
+    for summary in store.list().unwrap() {
+        let project = store.load(&summary.id).unwrap();
+        project
+            .validate()
+            .unwrap_or_else(|error| panic!("{}: {error}", project.title));
+        let takes: usize = project.batches.iter().map(|batch| batch.takes.len()).sum();
+        let entries: usize = project.tracks.iter().map(|track| track.entries.len()).sum();
+        println!(
+            "{}: {} shots, {} batches, {} takes, {} tracks, {} entries",
+            project.title,
+            project.draft.shots.len(),
+            project.batches.len(),
+            takes,
+            project.tracks.len(),
+            entries
+        );
+        store
+            .apply(
+                &summary.id,
+                Some(project.revision),
+                vec![change(
+                    json!({ "type": "update_outline", "outline": project.draft.outline }),
+                )],
+            )
+            .unwrap();
+    }
 }

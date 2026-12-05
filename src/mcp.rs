@@ -1,23 +1,35 @@
+//! Stdio MCP server: the write interface for agents. Tool input schemas are generated from the
+//! argument types, so they always match what the server accepts.
+
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use anyhow::Context;
+use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::draft;
-use crate::media::{self, ImportOptions};
-use crate::project::{AssetKind, Change, CustomTrackEntry, Store, StoreError};
-use crate::shot_packet;
+use crate::library::{self, CardPayload};
+use crate::media;
+use crate::project::{
+    Asset, AssetKind, Attach, Batch, Change, Character, DraftInput, Location, Project, Scene, Shot,
+    Store, StoreError, Take, Track, TrackEntry, TrackRole,
+};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 const DRAFT_SPEC_URI: &str = "director://specs/draft";
+const DRAFT_GUIDE: &str = include_str!("draft-guide.md");
+const INSTRUCTIONS: &str = "Local director-console MCP server; the web console only views projects and records reviews. \
+Read the project or shot first to learn its current revision, and pass it as expected_revision on every write. \
+apply_changes applies a list of changes atomically as one revision; prefer small upsert patches over rewriting whole collections. \
+A batch is one generation covering several shots; video versions, review comments and approval belong to batches.";
 
 pub fn serve_stdio(store: &Store) -> anyhow::Result<()> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    serve_io(store, stdin.lock(), stdout.lock())
+    serve_io(store, io::stdin().lock(), io::stdout().lock())
 }
 
 pub fn serve_io<R: BufRead, W: Write>(
@@ -108,16 +120,9 @@ impl From<StoreError> for RpcError {
             StoreError::Conflict { expected, actual } => Self::ToolFailed(
                 json!({
                     "code": "revision_conflict",
-                    "error": StoreError::Conflict { expected, actual }.to_string(),
+                    "error": error.to_string(),
                     "expected_revision": expected,
                     "actual_revision": actual,
-                })
-                .to_string(),
-            ),
-            StoreError::DraftInProgress => Self::ToolFailed(
-                json!({
-                    "code": "draft_in_progress",
-                    "error": error.to_string(),
                 })
                 .to_string(),
             ),
@@ -128,31 +133,47 @@ impl From<StoreError> for RpcError {
 
 impl From<anyhow::Error> for RpcError {
     fn from(error: anyhow::Error) -> Self {
+        Self::ToolFailed(format!("{error:#}"))
+    }
+}
+
+impl From<serde_json::Error> for RpcError {
+    fn from(error: serde_json::Error) -> Self {
         Self::ToolFailed(error.to_string())
     }
 }
+
+type ToolResult<T> = Result<T, RpcError>;
 
 fn handle_request(store: &Store, request: JsonRpcRequest) -> Option<JsonRpcResponse> {
     let id = request.id?;
     let result = match request.method.as_str() {
         "initialize" => Ok(handle_initialize(request.params)),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "tools/list" => Ok(json!({
+            "tools": tools()
+                .iter()
+                .map(|tool| json!({ "name": tool.name, "description": tool.description, "inputSchema": tool.schema }))
+                .collect::<Vec<_>>()
+        })),
         "tools/call" => handle_tool_call(store, request.params),
-        "resources/list" => Ok(json!({ "resources": resource_definitions() })),
+        "resources/list" => Ok(json!({ "resources": [{
+            "uri": DRAFT_SPEC_URI,
+            "name": "draft-spec",
+            "title": "Storyboard draft guide and schema",
+            "description": "Writing guidelines and the JSON Schema of the set_draft payload.",
+            "mimeType": "application/json"
+        }] })),
         "resources/read" => handle_resource_read(request.params),
         other => Err(RpcError::MethodNotFound(format!("未知方法：{other}"))),
     };
     Some(match result {
         Ok(value) => JsonRpcResponse::ok(id, value),
-        Err(RpcError::MethodNotFound(msg)) => JsonRpcResponse::error(id, -32601, msg),
-        Err(RpcError::InvalidParams(msg)) => JsonRpcResponse::error(id, -32602, msg),
-        Err(RpcError::ToolFailed(msg)) => JsonRpcResponse::ok(
+        Err(RpcError::MethodNotFound(message)) => JsonRpcResponse::error(id, -32601, message),
+        Err(RpcError::InvalidParams(message)) => JsonRpcResponse::error(id, -32602, message),
+        Err(RpcError::ToolFailed(message)) => JsonRpcResponse::ok(
             id,
-            json!({
-                "content": [{ "type": "text", "text": msg }],
-                "isError": true
-            }),
+            json!({ "content": [{ "type": "text", "text": message }], "isError": true }),
         ),
     })
 }
@@ -166,28 +187,10 @@ fn handle_initialize(params: Option<Value>) -> Value {
         .unwrap_or(DEFAULT_PROTOCOL_VERSION);
     json!({
         "protocolVersion": requested,
-        "capabilities": {
-            "tools": {},
-            "resources": {}
-        },
-        "serverInfo": {
-            "name": "director-console",
-            "version": env!("CARGO_PKG_VERSION")
-        },
-        "instructions": "Local director-console MCP server. Always read the latest project or shot to obtain its current revision, and pass expected_revision on every write."
+        "capabilities": { "tools": {}, "resources": {} },
+        "serverInfo": { "name": "director-console", "version": env!("CARGO_PKG_VERSION") },
+        "instructions": INSTRUCTIONS
     })
-}
-
-fn resource_definitions() -> Value {
-    json!([
-        {
-            "uri": DRAFT_SPEC_URI,
-            "name": "draft-spec",
-            "title": "Storyboard Draft Prompt & Schema",
-            "description": "Creative guidelines and strict JSON Schema for authoring a director-console Draft.",
-            "mimeType": "application/json"
-        }
-    ])
 }
 
 #[derive(Deserialize)]
@@ -195,32 +198,23 @@ struct ReadResourceParams {
     uri: String,
 }
 
-fn handle_resource_read(params: Option<Value>) -> Result<Value, RpcError> {
-    let params: ReadResourceParams = parse_params(params)?;
+fn handle_resource_read(params: Option<Value>) -> ToolResult<Value> {
+    let params: ReadResourceParams = parse(params.unwrap_or(Value::Null))?;
     if params.uri != DRAFT_SPEC_URI {
         return Err(RpcError::InvalidParams(format!(
             "未知资源 URI：{}",
             params.uri
         )));
     }
-    let body = serde_json::to_string_pretty(&draft_spec_value())
-        .map_err(|err| RpcError::ToolFailed(err.to_string()))?;
-    Ok(json!({
-        "contents": [{
-            "uri": DRAFT_SPEC_URI,
-            "mimeType": "application/json",
-            "text": body
-        }]
-    }))
+    Ok(json!({ "contents": [{
+        "uri": DRAFT_SPEC_URI,
+        "mimeType": "application/json",
+        "text": serde_json::to_string_pretty(&draft_spec())?
+    }] }))
 }
 
-fn draft_spec_value() -> Value {
-    let schema: Value = serde_json::from_str(draft::SCHEMA).unwrap_or(Value::Null);
-    json!({
-        "fps": 24,
-        "instructions": draft::PROMPT,
-        "schema": schema
-    })
+fn draft_spec() -> Value {
+    json!({ "fps": 24, "instructions": DRAFT_GUIDE, "schema": schema::<DraftInput>() })
 }
 
 #[derive(Deserialize)]
@@ -230,362 +224,526 @@ struct ToolCallParams {
     arguments: Value,
 }
 
-fn handle_tool_call(store: &Store, params: Option<Value>) -> Result<Value, RpcError> {
-    let params: ToolCallParams = parse_params(params)?;
-    let args = if params.arguments.is_null() {
+fn handle_tool_call(store: &Store, params: Option<Value>) -> ToolResult<Value> {
+    let params: ToolCallParams = parse(params.unwrap_or(Value::Null))?;
+    let tool = tools()
+        .iter()
+        .find(|tool| tool.name == params.name)
+        .ok_or_else(|| RpcError::MethodNotFound(format!("未知工具：{}", params.name)))?;
+    let arguments = if params.arguments.is_null() {
         json!({})
     } else {
         params.arguments
     };
-    let output = match params.name.as_str() {
-        "list_projects" => serde_json::to_value(store.list()?)
-            .map_err(|err| RpcError::ToolFailed(err.to_string()))?,
-        "create_project" => {
-            #[derive(Deserialize)]
-            struct Args {
-                title: String,
-                premise: String,
-            }
-            let args: Args = parse_args(args)?;
-            serde_json::to_value(store.create(args.title, args.premise)?)
-                .map_err(|err| RpcError::ToolFailed(err.to_string()))?
-        }
-        "get_project" => {
-            #[derive(Deserialize)]
-            struct Args {
-                project_id: String,
-            }
-            let args: Args = parse_args(args)?;
-            let project = store.load(&args.project_id)?;
-            let ready_shot_ids: Vec<String> = project
-                .draft
-                .shots
-                .iter()
-                .filter(|shot| project.shot_ready_to_generate(shot))
-                .map(|shot| shot.id.clone())
-                .collect();
-            let mut value = serde_json::to_value(&project)
-                .map_err(|err| RpcError::ToolFailed(err.to_string()))?;
-            if let Some(map) = value.as_object_mut() {
-                map.insert("ready_shot_ids".into(), json!(ready_shot_ids));
-            }
-            value
-        }
-        "get_shot" => {
-            #[derive(Deserialize)]
-            struct Args {
-                project_id: String,
-                shot_id: String,
-            }
-            let args: Args = parse_args(args)?;
-            let project = store.load(&args.project_id)?;
-            let root = store.project_dir(&args.project_id)?;
-            let packet = shot_packet(&project, &args.shot_id, &root)?;
-            let mut value = serde_json::to_value(packet)
-                .map_err(|err| RpcError::ToolFailed(err.to_string()))?;
-            if let Some(shot) = project.draft.shots.iter().find(|s| s.id == args.shot_id)
-                && let Some(map) = value.as_object_mut()
-            {
-                let upstream_approved = shot
-                    .handoff_from_shot_id
-                    .as_deref()
-                    .map(|id| project.shot_approved_take(id).is_some());
-                map.insert(
-                    "handoff_status".into(),
-                    json!({
-                        "batch_id": shot.batch_id,
-                        "handoff_from_shot_id": shot.handoff_from_shot_id,
-                        "handoff_note": shot.handoff_note,
-                        "upstream_approved": upstream_approved,
-                        "ready_to_generate": project.shot_ready_to_generate(shot),
-                    }),
-                );
-            }
-            value
-        }
-        "get_draft_spec" => draft_spec_value(),
-        "apply_change" => {
-            #[derive(Deserialize)]
-            struct Args {
-                project_id: String,
-                expected_revision: u64,
-                change: Change,
-            }
-            let args: Args = parse_args(args)?;
-            let project =
-                media::apply(store, &args.project_id, args.expected_revision, args.change)?;
-            serde_json::to_value(project).map_err(|err| RpcError::ToolFailed(err.to_string()))?
-        }
-        "import_media" => {
-            #[derive(Deserialize)]
-            struct Args {
-                project_id: String,
-                expected_revision: u64,
-                kind: AssetKind,
-                file_path: PathBuf,
-                #[serde(default)]
-                shot_id: Option<String>,
-                #[serde(default)]
-                offset_frames: u32,
-                #[serde(default)]
-                generation_batch_id: Option<String>,
-                #[serde(default)]
-                custom_track_id: Option<String>,
-                #[serde(default)]
-                custom_entry: Option<CustomTrackEntry>,
-            }
-            let args: Args = parse_args(args)?;
-            let custom_track_entry = match (args.custom_track_id, args.custom_entry) {
-                (None, None) => None,
-                (Some(track_id), Some(entry)) => Some((track_id, entry)),
-                _ => {
-                    return Err(RpcError::InvalidParams(
-                        "custom_track_id 与 custom_entry 必须同时提供".into(),
-                    ));
-                }
-            };
-            let options = ImportOptions {
-                expected_revision: args.expected_revision,
-                kind: args.kind,
-                shot_id: args.shot_id,
-                offset_frames: args.offset_frames,
-                custom_track_entry,
-                generation_batch_id: args.generation_batch_id,
-                character_id: None,
-                character_audio_label: None,
-            };
-            let result = media::import_file(store, &args.project_id, &args.file_path, options)?;
-            serde_json::to_value(result).map_err(|err| RpcError::ToolFailed(err.to_string()))?
-        }
-        "get_video_frames" => {
-            #[derive(Deserialize)]
-            struct Args {
-                project_id: String,
-                asset_id: String,
-            }
-            let args: Args = parse_args(args)?;
-            let project = store.load(&args.project_id)?;
-            let asset = project
-                .assets
-                .iter()
-                .find(|asset| asset.id == args.asset_id)
-                .ok_or(StoreError::NotFound)?;
-            if asset.kind != AssetKind::Video {
-                return Err(RpcError::ToolFailed("只有视频素材可以读取逐帧时间".into()));
-            }
-            let path = store
-                .project_dir(&args.project_id)?
-                .join("media")
-                .join(&asset.filename);
-            let times_us = media::video_frame_times(&path)?;
-            json!({
-                "project_id": args.project_id,
-                "asset_id": args.asset_id,
-                "times_us": times_us
-            })
-        }
-        "check_export" => {
-            #[derive(Deserialize)]
-            struct Args {
-                project_id: String,
-                #[serde(default)]
-                expected_revision: Option<u64>,
-            }
-            let args: Args = parse_args(args)?;
-            let revision =
-                media::preflight_export(store, &args.project_id, args.expected_revision)?;
-            json!({
-                "project_id": args.project_id,
-                "revision": revision,
-                "ready": true
-            })
-        }
-        "export_edit_package" => {
-            #[derive(Deserialize)]
-            struct Args {
-                project_id: String,
-                #[serde(default)]
-                expected_revision: Option<u64>,
-                output_path: PathBuf,
-            }
-            let args: Args = parse_args(args)?;
-            let (mut archive, revision) =
-                media::export_selected(store, &args.project_id, args.expected_revision)?;
-            if let Some(parent) = args.output_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("无法创建导出目录 {}", parent.display()))?;
-            }
-            let mut out = File::create(&args.output_path)
-                .with_context(|| format!("无法创建导出文件 {}", args.output_path.display()))?;
-            let bytes = io::copy(&mut archive, &mut out)
-                .with_context(|| format!("无法写入导出文件 {}", args.output_path.display()))?;
-            out.flush().context("无法刷新导出文件")?;
-            json!({
-                "project_id": args.project_id,
-                "revision": revision,
-                "output_path": args.output_path,
-                "bytes": bytes
-            })
-        }
-        other => return Err(RpcError::MethodNotFound(format!("未知工具：{other}"))),
-    };
-
-    let text = serde_json::to_string_pretty(&output)
-        .map_err(|err| RpcError::ToolFailed(err.to_string()))?;
+    let output = (tool.run)(store, arguments)?;
     Ok(json!({
-        "content": [{ "type": "text", "text": text }],
+        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&output)? }],
         "isError": false
     }))
 }
 
-fn parse_params<T: for<'de> Deserialize<'de>>(params: Option<Value>) -> Result<T, RpcError> {
-    let value = params.ok_or_else(|| RpcError::InvalidParams("缺少 params".into()))?;
-    serde_json::from_value(value).map_err(|err| RpcError::InvalidParams(format!("参数无效：{err}")))
-}
-
-fn parse_args<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, RpcError> {
+fn parse<T: DeserializeOwned>(value: Value) -> ToolResult<T> {
     serde_json::from_value(value)
-        .map_err(|err| RpcError::InvalidParams(format!("工具参数无效：{err}")))
+        .map_err(|error| RpcError::InvalidParams(format!("参数无效：{error}")))
 }
 
-fn tool_definitions() -> Value {
-    json!([
-        {
-            "name": "list_projects",
-            "description": "List all local director-console projects with their IDs, titles, and current revisions.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "create_project",
-            "description": "Create a new director-console project from a title and story premise.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "title": { "type": "string", "description": "Non-empty project title." },
-                    "premise": { "type": "string", "description": "Story premise and creative requirements." }
+fn schema<T: JsonSchema>() -> Value {
+    let mut value = serde_json::to_value(schemars::schema_for!(T)).expect("schemas serialize");
+    if let Some(object) = value.as_object_mut() {
+        object.remove("$schema");
+        object.remove("title");
+    }
+    value
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------------------------
+
+type Handler = Box<dyn Fn(&Store, Value) -> ToolResult<Value> + Send + Sync>;
+
+struct Tool {
+    name: &'static str,
+    description: &'static str,
+    schema: Value,
+    run: Handler,
+}
+
+fn tool<A, R>(
+    name: &'static str,
+    description: &'static str,
+    run: fn(&Store, A) -> ToolResult<R>,
+) -> Tool
+where
+    A: DeserializeOwned + JsonSchema + 'static,
+    R: Serialize + 'static,
+{
+    Tool {
+        name,
+        description,
+        schema: schema::<A>(),
+        run: Box::new(move |store, arguments| {
+            Ok(serde_json::to_value(run(store, parse(arguments)?)?)?)
+        }),
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NoArgs {}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ProjectArgs {
+    project_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CreateProject {
+    title: String,
+    #[serde(default)]
+    premise: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ShotArgs {
+    project_id: String,
+    shot_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ApplyChanges {
+    project_id: String,
+    expected_revision: u64,
+    /// Applied in order, atomically, as one new revision.
+    changes: Vec<Change>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ImportMedia {
+    project_id: String,
+    expected_revision: u64,
+    kind: AssetKind,
+    /// Readable local path of a JPG/PNG/WebP image, WAV/MP3/M4A/OGG audio or MP4/WebM video.
+    file_path: PathBuf,
+    #[serde(default)]
+    attach: Option<Attach>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct BatchArgs {
+    project_id: String,
+    expected_revision: u64,
+    batch_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AssetArgs {
+    project_id: String,
+    asset_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CheckExport {
+    project_id: String,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ExportPackage {
+    project_id: String,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    /// Destination .zip path.
+    output_path: PathBuf,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CardArgs {
+    card_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SaveCard {
+    /// Omit to create a new card.
+    #[serde(default)]
+    card_id: Option<String>,
+    #[serde(flatten)]
+    card: CardPayload,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AddCardMedia {
+    card_id: String,
+    kind: AssetKind,
+    file_path: PathBuf,
+    #[serde(default)]
+    label: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CardAssetArgs {
+    card_id: String,
+    asset_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ImportCard {
+    project_id: String,
+    expected_revision: u64,
+    card_id: String,
+    /// Character to replace; defaults to the character linked to the card, else a new one.
+    #[serde(default)]
+    character_id: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PublishCharacter {
+    project_id: String,
+    expected_revision: u64,
+    character_id: String,
+}
+
+fn tools() -> &'static [Tool] {
+    static TOOLS: OnceLock<Vec<Tool>> = OnceLock::new();
+    TOOLS.get_or_init(|| {
+        vec![
+            tool("list_projects", "List local projects with their IDs, titles and revisions.", |store, NoArgs {}| {
+                Ok(store.list()?)
+            }),
+            tool("create_project", "Create an empty project.", |store, args: CreateProject| {
+                Ok(store.create(args.title, args.premise)?)
+            }),
+            tool(
+                "get_project",
+                "Load the whole project: draft, batches with versions and reviews, tracks and assets, plus ready_batch_ids (batches whose upstream handoff is approved).",
+                |store, args: ProjectArgs| project_view(store.load(&args.project_id)?),
+            ),
+            tool(
+                "get_shot",
+                "Load one shot's work packet: scene, location, cast, references, all track entries covering it, its batch with versions and review notes, and absolute paths of the media involved.",
+                |store, args: ShotArgs| {
+                    let project = store.load(&args.project_id)?;
+                    Ok(serde_json::to_value(shot_packet(store, &project, &args.shot_id)?)?)
                 },
-                "required": ["title", "premise"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "get_project",
-            "description": "Load the full project state (revision, fps, draft, assets, audio cues, generation_batches, custom_tracks).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" }
+            ),
+            tool(
+                "get_draft_spec",
+                "Get the guide and JSON Schema for writing a first draft with a set_draft change.",
+                |_, NoArgs {}| Ok(draft_spec()),
+            ),
+            tool(
+                "apply_changes",
+                "Apply a list of changes atomically as one revision. Use upsert/remove for shots, characters, locations, scenes, tracks and batches (merge-patch by id), upsert_track_entry for track cards, reorder_shots for the edit order, and the take/comment changes for review.",
+                |store, args: ApplyChanges| Ok(store.apply(&args.project_id, Some(args.expected_revision), args.changes)?),
+            ),
+            tool(
+                "import_media",
+                "Copy a local media file into the project, optionally attaching it as a batch version, a batch head frame, a track entry asset or a character portrait/voice.",
+                |store, args: ImportMedia| {
+                    Ok(media::import_file(
+                        store,
+                        &args.project_id,
+                        args.expected_revision,
+                        args.kind,
+                        &args.file_path,
+                        args.attach,
+                    )?)
                 },
-                "required": ["project_id"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "get_shot",
-            "description": "Load a shot work packet containing revision, scene/location/character details, primary_reference_asset_id, absolute media paths, takes with comments, and generation_batches.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" },
-                    "shot_id": { "type": "string" }
+            ),
+            tool(
+                "extract_batch_head",
+                "Take the last frame of the upstream (`after`) batch's approved version and set it as this batch's head frame.",
+                |store, args: BatchArgs| {
+                    Ok(media::extract_batch_head(store, &args.project_id, args.expected_revision, &args.batch_id)?)
                 },
-                "required": ["project_id", "shot_id"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "get_draft_spec",
-            "description": "Get the storyboard draft writing instructions and strict JSON Schema so the host agent can author a Draft directly.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "apply_change",
-            "description": "Apply a structural, batch, track, reference, audio, or review mutation to a project using optimistic locking (expected_revision). Supported change.type values: update_project, set_draft, edit_draft, set_generation_batches, set_custom_tracks, add_reference, set_primary_reference, remove_reference, add_audio, move_audio, remove_audio, set_take_status, select_take, add_comment.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" },
-                    "expected_revision": { "type": "integer", "minimum": 0 },
-                    "change": {
-                        "type": "object",
-                        "description": "Tagged union with field 'type' (snake_case Change variant) and its payload fields."
+            ),
+            tool(
+                "get_video_frames",
+                "Presentation timestamps (times_us) of every frame of a video asset.",
+                |store, args: AssetArgs| {
+                    let project = store.load(&args.project_id)?;
+                    let asset = project.asset(&args.asset_id).ok_or(StoreError::NotFound)?;
+                    if asset.kind != AssetKind::Video {
+                        return Err(RpcError::ToolFailed("只有视频素材可以读取逐帧时间".into()));
                     }
+                    let times_us = media::video_frame_times(&store.media_path(&args.project_id, asset)?)?;
+                    Ok(json!({ "asset_id": args.asset_id, "times_us": times_us }))
                 },
-                "required": ["project_id", "expected_revision", "change"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "import_media",
-            "description": "Import a local image, audio, or video file into the project and optionally attach it to a shot, custom track entry, or shared_clip generation batch.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" },
-                    "expected_revision": { "type": "integer", "minimum": 0 },
-                    "kind": { "type": "string", "enum": ["image", "audio", "video"] },
-                    "file_path": { "type": "string", "description": "Absolute or readable local path to the media file." },
-                    "shot_id": { "type": "string" },
-                    "offset_frames": { "type": "integer", "minimum": 0 },
-                    "generation_batch_id": { "type": "string", "description": "Attach a single shared video to a shared_clip batch." },
-                    "custom_track_id": { "type": "string" },
-                    "custom_entry": { "type": "object" }
+            ),
+            tool(
+                "check_export",
+                "Check that every selected batch version exists and its segment frames resolve, before exporting.",
+                |store, args: CheckExport| {
+                    let revision = media::preflight_export(store, &args.project_id, args.expected_revision)?;
+                    Ok(json!({ "revision": revision, "ready": true }))
                 },
-                "required": ["project_id", "expected_revision", "kind", "file_path"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "get_video_frames",
-            "description": "Inspect presentation timestamps (times_us) of every frame in a video asset via ffprobe.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" },
-                    "asset_id": { "type": "string" }
+            ),
+            tool(
+                "export_edit_package",
+                "Write the edit package ZIP (each selected source video once, plus edit-list.json with every shot's source window) to output_path.",
+                |store, args: ExportPackage| {
+                    let (mut archive, revision) =
+                        media::export_package(store, &args.project_id, args.expected_revision)?;
+                    if let Some(parent) = args.output_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+                        fs::create_dir_all(parent).with_context(|| format!("无法创建导出目录 {}", parent.display()))?;
+                    }
+                    let mut output = File::create(&args.output_path)
+                        .with_context(|| format!("无法创建导出文件 {}", args.output_path.display()))?;
+                    let bytes = io::copy(&mut archive, &mut output).context("无法写入导出文件")?;
+                    Ok(json!({ "revision": revision, "output_path": args.output_path, "bytes": bytes }))
                 },
-                "required": ["project_id", "asset_id"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "check_export",
-            "description": "Preflight-check whether selected takes exist on disk and match optional expected_revision before exporting.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" },
-                    "expected_revision": { "type": "integer", "minimum": 0 }
+            ),
+            tool("list_character_cards", "List the shared character card library.", |store, NoArgs {}| {
+                Ok(library::list_cards(store)?)
+            }),
+            tool("get_character_card", "Load one library card.", |store, args: CardArgs| {
+                Ok(library::get_card(store, &args.card_id)?)
+            }),
+            tool(
+                "save_character_card",
+                "Create a library card, or update card_id. image_ids reorders existing images; audio_labels relabels voices.",
+                |store, args: SaveCard| Ok(library::save_card(store, args.card_id.as_deref(), args.card)?),
+            ),
+            tool("delete_character_card", "Delete a library card and its media.", |store, args: CardArgs| {
+                library::delete_card(store, &args.card_id)?;
+                Ok(json!({ "deleted": args.card_id }))
+            }),
+            tool(
+                "add_character_card_media",
+                "Copy a local image or voice sample into a library card.",
+                |store, args: AddCardMedia| {
+                    Ok(library::add_card_media(store, &args.card_id, args.kind, &args.file_path, &args.label)?)
                 },
-                "required": ["project_id"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "export_edit_package",
-            "description": "Export selected takes and edit-list.json as a ZIP package to output_path.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" },
-                    "expected_revision": { "type": "integer", "minimum": 0 },
-                    "output_path": { "type": "string", "description": "Destination .zip file path." }
+            ),
+            tool(
+                "remove_character_card_media",
+                "Remove an image or voice sample from a library card.",
+                |store, args: CardAssetArgs| Ok(library::remove_card_media(store, &args.card_id, &args.asset_id)?),
+            ),
+            tool(
+                "import_character_card",
+                "Copy a library card into the project as a character, in one revision.",
+                |store, args: ImportCard| {
+                    Ok(library::import_card(
+                        store,
+                        &args.project_id,
+                        args.expected_revision,
+                        &args.card_id,
+                        args.character_id,
+                    )?)
                 },
-                "required": ["project_id", "output_path"],
-                "additionalProperties": false
-            }
+            ),
+            tool(
+                "publish_character",
+                "Save a project character to the library (replacing its linked card) and link it.",
+                |store, args: PublishCharacter| {
+                    let (project, card) =
+                        library::publish_character(store, &args.project_id, args.expected_revision, &args.character_id)?;
+                    Ok(json!({ "project": project, "card": card }))
+                },
+            ),
+        ]
+    })
+}
+
+#[derive(Serialize)]
+struct ProjectView {
+    #[serde(flatten)]
+    project: Project,
+    ready_batch_ids: Vec<String>,
+}
+
+fn project_view(project: Project) -> ToolResult<ProjectView> {
+    let ready_batch_ids = project
+        .batches
+        .iter()
+        .filter(|batch| project.batch_ready(batch))
+        .map(|batch| batch.id.clone())
+        .collect();
+    Ok(ProjectView {
+        project,
+        ready_batch_ids,
+    })
+}
+
+#[derive(Serialize)]
+struct ShotPacket<'a> {
+    project_id: &'a str,
+    project_title: &'a str,
+    revision: u64,
+    fps: u32,
+    outline: &'a str,
+    shot: &'a Shot,
+    start_frame: u64,
+    scene: Option<&'a Scene>,
+    location: Option<&'a Location>,
+    characters: Vec<&'a Character>,
+    primary_reference_asset_id: Option<&'a str>,
+    reference_asset_ids: Vec<&'a str>,
+    track_entries: Vec<PacketEntry<'a>>,
+    batch: Option<PacketBatch<'a>>,
+    media: Vec<MediaPath<'a>>,
+}
+
+#[derive(Serialize)]
+struct PacketEntry<'a> {
+    track_id: &'a str,
+    track_title: &'a str,
+    role: TrackRole,
+    #[serde(flatten)]
+    entry: &'a TrackEntry,
+}
+
+#[derive(Serialize)]
+struct PacketBatch<'a> {
+    #[serde(flatten)]
+    batch: &'a Batch,
+    /// This shot's position in the batch and its resolved source frames `[from, to)`.
+    segment_index: usize,
+    from_frame: u32,
+    to_frame: u32,
+    ready: bool,
+    upstream_approved_take: Option<&'a Take>,
+}
+
+#[derive(Serialize)]
+struct MediaPath<'a> {
+    #[serde(flatten)]
+    asset: &'a Asset,
+    path: PathBuf,
+}
+
+fn shot_packet<'a>(
+    store: &Store,
+    project: &'a Project,
+    shot_id: &str,
+) -> ToolResult<ShotPacket<'a>> {
+    let shot = project
+        .shot(shot_id)
+        .ok_or_else(|| RpcError::ToolFailed(format!("找不到镜头 {shot_id}")))?;
+    let start_frame = project
+        .draft
+        .shots
+        .iter()
+        .take_while(|item| item.id != shot_id)
+        .map(|item| u64::from(item.duration_frames))
+        .sum();
+    let scene = project
+        .draft
+        .scenes
+        .iter()
+        .find(|item| item.id == shot.scene_id);
+    let location = scene.and_then(|scene| {
+        project
+            .draft
+            .locations
+            .iter()
+            .find(|item| item.id == scene.location_id)
+    });
+    let characters = project.shot_characters(shot_id);
+    let reference_asset_ids = project.shot_references(shot_id);
+    let track_entries: Vec<_> = project
+        .entries_covering(shot_id)
+        .into_iter()
+        .map(|(track, entry): (&Track, &TrackEntry)| PacketEntry {
+            track_id: &track.id,
+            track_title: &track.title,
+            role: track.role,
+            entry,
+        })
+        .collect();
+    let batch = project.batch_of(shot_id).map(|batch| {
+        let segment_index = batch
+            .segments
+            .iter()
+            .position(|item| item.shot_id == shot_id)
+            .unwrap_or(0);
+        let (from_frame, to_frame) = project.segment_ranges(batch)[segment_index];
+        PacketBatch {
+            batch,
+            segment_index,
+            from_frame,
+            to_frame,
+            ready: project.batch_ready(batch),
+            upstream_approved_take: batch
+                .after
+                .as_deref()
+                .and_then(|id| project.batch(id))
+                .and_then(|upstream| project.approved_take(upstream)),
         }
-    ])
+    });
+
+    let mut ids: Vec<&str> = Vec::new();
+    for character in &characters {
+        ids.extend(character.image_asset_ids.iter().map(String::as_str));
+        ids.extend(
+            character
+                .audio_refs
+                .iter()
+                .map(|audio| audio.asset_id.as_str()),
+        );
+    }
+    for item in &track_entries {
+        let entry = item.entry;
+        for list in [
+            &entry.image_asset_ids,
+            &entry.audio_asset_ids,
+            &entry.video_asset_ids,
+        ] {
+            ids.extend(list.iter().map(String::as_str));
+        }
+    }
+    if let Some(item) = &batch {
+        ids.extend(item.batch.takes.iter().map(|take| take.asset_id.as_str()));
+        ids.extend(item.batch.head_asset_id.as_deref());
+        ids.extend(
+            item.upstream_approved_take
+                .map(|take| take.asset_id.as_str()),
+        );
+    }
+    let mut seen = HashSet::new();
+    let root = store.project_dir(&project.id)?.join("media");
+    let media = ids
+        .into_iter()
+        .filter(|id| seen.insert(*id))
+        .filter_map(|id| project.asset(id))
+        .map(|asset| MediaPath {
+            asset,
+            path: root.join(&asset.filename),
+        })
+        .collect();
+    Ok(ShotPacket {
+        project_id: &project.id,
+        project_title: &project.title,
+        revision: project.revision,
+        fps: project.fps,
+        outline: &project.draft.outline,
+        shot,
+        start_frame,
+        scene,
+        location,
+        characters,
+        primary_reference_asset_id: reference_asset_ids.first().copied(),
+        reference_asset_ids,
+        track_entries,
+        batch,
+        media,
+    })
 }
 
 #[cfg(test)]
@@ -595,215 +753,141 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
-    use super::serve_io;
+    use super::{serve_io, tools};
     use crate::project::Store;
 
-    fn run_rpc(store: &Store, requests: Vec<Value>) -> Vec<Value> {
+    fn call(store: &Store, requests: Vec<Value>) -> Vec<Value> {
         let input = requests
-            .into_iter()
-            .map(|req| req.to_string())
+            .iter()
+            .map(Value::to_string)
             .collect::<Vec<_>>()
             .join("\n");
         let mut output = Vec::new();
         serve_io(store, Cursor::new(input.into_bytes()), &mut output).expect("serve_io");
-        let text = String::from_utf8(output).expect("utf8");
-        text.lines()
-            .filter(|line| !line.trim().is_empty())
+        String::from_utf8(output)
+            .expect("utf8")
+            .lines()
             .map(|line| serde_json::from_str(line).expect("json response"))
             .collect()
     }
 
-    fn parse_tool_payload(response: &Value) -> Value {
-        let text = response["result"]["content"][0]["text"]
-            .as_str()
-            .expect("tool text");
-        serde_json::from_str(text).expect("tool json payload")
+    fn tool(store: &Store, name: &str, arguments: Value) -> (bool, Value) {
+        let response = call(
+            store,
+            vec![json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } })],
+        )
+        .remove(0);
+        let result = &response["result"];
+        let text = result["content"][0]["text"].as_str().expect("tool text");
+        let payload = serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()));
+        (result["isError"] == true, payload)
     }
 
     #[test]
-    fn mcp_lifecycle_draft_and_conflict_flow() {
-        let dir = TempDir::new().expect("tempdir");
-        let store = Store::new(dir.path()).expect("store");
+    fn every_tool_publishes_an_object_schema() {
+        for tool in tools() {
+            assert_eq!(tool.schema["type"], "object", "{}", tool.name);
+        }
+        let apply = tools()
+            .iter()
+            .find(|tool| tool.name == "apply_changes")
+            .unwrap();
+        let text = apply.schema.to_string();
+        for change in [
+            "set_draft",
+            "upsert",
+            "reorder_shots",
+            "upsert_track_entry",
+            "add_comment",
+        ] {
+            assert!(text.contains(change), "apply_changes schema lists {change}");
+        }
+        assert!(!text.contains("add_asset"), "internal changes stay private");
+    }
 
-        let responses = run_rpc(
+    #[test]
+    fn agents_draft_patch_and_detect_stale_revisions() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path()).unwrap();
+        let responses = call(
             &store,
             vec![
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": { "protocolVersion": "2025-03-26" }
-                }),
-                json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/initialized"
-                }),
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/list"
-                }),
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "resources/read",
-                    "params": { "uri": "director://specs/draft" }
-                }),
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 4,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "create_project",
-                        "arguments": {
-                            "title": "Rainy Alley",
-                            "premise": "A courier spots a glowing letter in a rainy alley."
-                        }
-                    }
-                }),
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26" } }),
+                json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+                json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": { "uri": "director://specs/draft" } }),
             ],
         );
-
-        assert_eq!(responses.len(), 4);
+        assert_eq!(responses.len(), 2);
         assert_eq!(responses[0]["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(
-            responses[1]["result"]["tools"]
-                .as_array()
-                .expect("tools")
-                .len(),
-            10
+        assert!(
+            responses[1]["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("\"fps\": 24")
         );
-        let spec_text = responses[2]["result"]["contents"][0]["text"]
-            .as_str()
-            .expect("spec text");
-        assert!(spec_text.contains("\"fps\": 24"));
 
-        let created = parse_tool_payload(&responses[3]);
-        let project_id = created["id"].as_str().expect("project id").to_owned();
-        assert_eq!(created["revision"], 0);
-
-        let draft_responses = run_rpc(
+        let (_, created) = tool(&store, "create_project", json!({ "title": "Rainy Alley" }));
+        let id = created["id"].as_str().unwrap().to_owned();
+        let (failed, drafted) = tool(
             &store,
-            vec![
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 5,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "apply_change",
-                        "arguments": {
-                            "project_id": project_id,
-                            "expected_revision": 0,
-                            "change": {
-                                "type": "set_draft",
-                                "draft": {
-                                    "outline": "Courier finds a glowing letter.",
-                                    "characters": [{ "id": "courier", "name": "Courier", "description": "Raincoat." }],
-                                    "locations": [{ "id": "alley", "name": "Alley", "description": "Wet stone." }],
-                                    "scenes": [{ "id": "SC1", "title": "Discovery", "location_id": "alley", "description": "Night rain." }],
-                                    "shots": [{
-                                        "id": "S01",
-                                        "scene_id": "SC1",
-                                        "title": "Pick up letter",
-                                        "action": "Courier crouches by the puddle.",
-                                        "camera": "Medium shot",
-                                        "duration_frames": 48,
-                                        "character_ids": ["courier"],
-                                        "reference_requirements": ["Wet alley night keyframe"]
-                                    }]
-                                }
-                            }
-                        }
-                    }
-                }),
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 6,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "get_shot",
-                        "arguments": {
-                            "project_id": project_id,
-                            "shot_id": "S01"
-                        }
-                    }
-                }),
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 7,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "apply_change",
-                        "arguments": {
-                            "project_id": project_id,
-                            "expected_revision": 0,
-                            "change": {
-                                "type": "update_project",
-                                "title": "Stale",
-                                "premise": "Stale"
-                            }
-                        }
-                    }
-                }),
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 8,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "list_projects",
-                        "arguments": {}
-                    }
-                }),
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 9,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "get_draft_spec",
-                        "arguments": {}
-                    }
-                }),
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 10,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "check_export",
-                        "arguments": {
-                            "project_id": project_id,
-                            "expected_revision": 1
-                        }
-                    }
-                }),
-            ],
+            "apply_changes",
+            json!({ "project_id": id, "expected_revision": 0, "changes": [{
+                "type": "set_draft",
+                "draft": {
+                    "outline": "Courier finds a glowing letter.",
+                    "characters": [{ "id": "courier", "name": "Courier" }],
+                    "locations": [{ "id": "alley", "name": "Alley" }],
+                    "scenes": [{ "id": "SC1", "title": "Discovery", "location_id": "alley" }],
+                    "shots": [
+                        { "id": "S01", "scene_id": "SC1", "title": "Puddle", "duration_frames": 48, "character_ids": ["courier"] },
+                        { "id": "S02", "scene_id": "SC1", "title": "Letter", "duration_frames": 24 }
+                    ]
+                }
+            }, {
+                "type": "upsert", "collection": "batches",
+                "item": { "id": "M01", "segments": [{ "shot_id": "S01" }, { "shot_id": "S02" }] }
+            }] }),
         );
+        assert!(!failed, "{drafted}");
+        assert_eq!(drafted["revision"], 1);
 
-        assert_eq!(draft_responses[0]["result"]["isError"], false);
-        assert_eq!(parse_tool_payload(&draft_responses[0])["revision"], 1);
+        let (_, packet) = tool(
+            &store,
+            "get_shot",
+            json!({ "project_id": id, "shot_id": "S02" }),
+        );
+        assert_eq!(packet["batch"]["id"], "M01");
+        assert_eq!(packet["batch"]["from_frame"], 48);
+        assert_eq!(packet["batch"]["to_frame"], 72);
+        let (_, packet) = tool(
+            &store,
+            "get_shot",
+            json!({ "project_id": id, "shot_id": "S01" }),
+        );
+        assert_eq!(packet["characters"][0]["id"], "courier");
 
-        let shot = parse_tool_payload(&draft_responses[1]);
-        assert_eq!(shot["shot"]["id"], "S01");
-        assert_eq!(shot["revision"], 1);
+        let (failed, patched) = tool(
+            &store,
+            "apply_changes",
+            json!({ "project_id": id, "expected_revision": 1, "changes": [
+                { "type": "upsert", "collection": "shots", "item": { "id": "S02", "title": "Open the letter" } }
+            ] }),
+        );
+        assert!(!failed, "{patched}");
+        assert_eq!(patched["draft"]["shots"][1]["title"], "Open the letter");
+        assert_eq!(patched["draft"]["shots"][1]["duration_frames"], 24);
 
-        assert_eq!(draft_responses[2]["result"]["isError"], true);
-        let conflict = parse_tool_payload(&draft_responses[2]);
+        let (failed, conflict) = tool(
+            &store,
+            "apply_changes",
+            json!({ "project_id": id, "expected_revision": 1, "changes": [{ "type": "update_outline", "outline": "Stale" }] }),
+        );
+        assert!(failed);
         assert_eq!(conflict["code"], "revision_conflict");
-        assert_eq!(conflict["expected_revision"], 0);
-        assert_eq!(conflict["actual_revision"], 1);
+        assert_eq!(conflict["actual_revision"], 2);
 
-        assert_eq!(draft_responses[3]["result"]["isError"], false);
-        let projects = parse_tool_payload(&draft_responses[3]);
-        assert_eq!(projects.as_array().expect("projects").len(), 1);
-        assert_eq!(projects[0]["id"], project_id);
-
-        assert_eq!(draft_responses[4]["result"]["isError"], false);
-        let spec = parse_tool_payload(&draft_responses[4]);
-        assert_eq!(spec["fps"], 24);
-
-        assert_eq!(draft_responses[5]["result"]["isError"], true);
-        assert_eq!(
-            draft_responses[5]["result"]["content"][0]["text"],
-            "请先选用至少一个通过审查的版本"
-        );
+        let (failed, message) = tool(&store, "check_export", json!({ "project_id": id }));
+        assert!(failed);
+        assert_eq!(message, "请先为至少一个批次选用通过审查的版本");
     }
 }
