@@ -11,35 +11,16 @@
       <h1>通过本地服务打开导演台</h1>
       <p>导演台从本地服务读取项目、参考图和视频。</p>
       <a class="button button-primary" href="http://127.0.0.1:7356/">打开导演台</a>
-      <p>若连接失败，请在项目目录运行 <code>cargo run -- serve</code>。</p>
+      <p>若连接失败，请在项目目录运行 <code>cargo run</code>。</p>
     </main>
     <header class="app-header">
       <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>导演台</span></div>
       <div class="header-divider"></div>
       <div id="project-picker" class="project-picker"></div>
       <span id="work-status" class="work-status" role="status" aria-live="polite"></span>
-      <button class="button button-quiet header-button" type="button" data-action="new-project"><span aria-hidden="true">＋</span> 新项目</button>
     </header>
-    <aside class="edit-conflict" aria-labelledby="edit-conflict-title" hidden>
-      <div>
-        <h2 id="edit-conflict-title">项目已更新</h2>
-        <p data-edit-conflict-message role="status"></p>
-      </div>
-      <div class="actions">
-        <button type="button" class="button button-primary" data-action="edit-conflict-retry">保留修改并重试</button>
-        <button type="button" class="button" data-action="edit-conflict-reload">载入最新版</button>
-      </div>
-    </aside>
     <div id="app" aria-live="off"></div>
     <div id="notifications" class="notifications" aria-live="polite" aria-atomic="true"></div>
-    <dialog id="project-dialog" aria-labelledby="project-dialog-label">
-      <form id="create-project" class="stack" data-form="create-project">
-        <div class="panel-heading"><h2 id="project-dialog-label">新建项目</h2><button type="button" class="button button-icon" data-action="close-new-project" aria-label="关闭">×</button></div>
-        <label class="field">项目名<input name="title" maxlength="160" required autofocus></label>
-        <label class="field">剧情梗概<textarea name="premise" rows="6" placeholder="写下人物、事件与他们要做的选择" required></textarea></label>
-        <div class="actions dialog-actions"><button type="button" class="button button-quiet" data-action="close-new-project">取消</button><button type="submit" class="button button-primary">创建项目</button></div>
-      </form>
-    </dialog>
     <dialog id="reference-preview" class="reference-preview" aria-labelledby="reference-preview-name">
       <div class="panel-heading"><h2 id="reference-preview-name"></h2><button type="button" id="reference-preview-close" class="button button-icon" aria-label="关闭参考图预览" autofocus>×</button></div>
       <div class="reference-preview-stage"><img id="reference-preview-image" alt=""><p id="reference-preview-error" class="description" hidden>参考图无法读取</p></div>

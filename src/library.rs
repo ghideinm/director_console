@@ -10,6 +10,7 @@ use rusqlite::{Connection, OptionalExtension};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use ts_rs::TS;
 use uuid::Uuid;
 
 use crate::media;
@@ -23,14 +24,16 @@ const LIBRARY_DB: &str = "library.sqlite3";
 
 type Result<T> = std::result::Result<T, StoreError>;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, TS)]
+#[ts(export)]
 pub struct LibraryAudio {
     pub asset: Asset,
     #[serde(default)]
     pub label: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, TS)]
+#[ts(export)]
 pub struct LibraryCard {
     pub id: String,
     pub name: String,

@@ -1,5 +1,5 @@
-import type { ReviewRegion } from './project.js';
-import { timecode } from './view.js';
+import type { ReviewRegion } from './model.js';
+import { timecode } from './html.js';
 
 const scale = 10_000;
 interface Mark { atMs: number; region: ReviewRegion }

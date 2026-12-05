@@ -18,6 +18,7 @@ use anyhow::Context;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 use uuid::Uuid;
 
 pub use change::{Attach, Change, Collection, DraftInput};
@@ -85,10 +86,12 @@ pub(crate) fn invalid(message: impl Into<String>) -> StoreError {
 // Document model
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 pub struct Project {
     pub schema_version: u32,
     pub id: String,
+    #[ts(type = "number")]
     pub revision: u64,
     pub title: String,
     pub premise: String,
@@ -104,14 +107,17 @@ pub struct Project {
     pub assets: Vec<Asset>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
 pub struct ProjectSummary {
     pub id: String,
+    #[ts(type = "number")]
     pub revision: u64,
     pub title: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 pub struct Draft {
     #[serde(default)]
     pub outline: String,
@@ -130,7 +136,8 @@ fn new_id() -> String {
     Uuid::new_v4().to_string()
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 pub struct Note {
     #[serde(default = "new_id")]
     pub id: String,
@@ -140,14 +147,16 @@ pub struct Note {
     pub content: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 pub struct CharacterAudioRef {
     pub asset_id: String,
     #[serde(default)]
     pub label: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 pub struct Character {
     pub id: String,
     pub name: String,
@@ -164,7 +173,8 @@ pub struct Character {
     pub library_card_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 pub struct Location {
     pub id: String,
     pub name: String,
@@ -172,7 +182,8 @@ pub struct Location {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 pub struct Scene {
     pub id: String,
     pub title: String,
@@ -181,7 +192,8 @@ pub struct Scene {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 #[serde(rename_all = "snake_case")]
 pub enum TransitionKind {
     Cut,
@@ -196,7 +208,8 @@ pub enum TransitionKind {
     LCut,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 pub struct ShotTransition {
     pub kind: TransitionKind,
     #[serde(default)]
@@ -205,7 +218,8 @@ pub struct ShotTransition {
     pub note: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 pub struct Shot {
     pub id: String,
     pub scene_id: String,
@@ -224,7 +238,8 @@ pub struct Shot {
     pub parent_shot_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 #[serde(rename_all = "snake_case")]
 pub enum AssetKind {
     Image,
@@ -232,19 +247,22 @@ pub enum AssetKind {
     Video,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 pub struct Asset {
     pub id: String,
     pub kind: AssetKind,
     pub name: String,
     pub filename: String,
     pub content_type: String,
+    #[ts(type = "number | null")]
     pub duration_ms: Option<u64>,
 }
 
 /// One generation: a single source video covering `segments` in generation order. The shots need
 /// not be adjacent in the edit. Review happens on the whole source video.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 pub struct Batch {
     pub id: String,
     #[serde(default)]
@@ -267,7 +285,8 @@ pub struct Batch {
 
 /// A shot's part of the source video, as `[from_frame, to_frame)`. When the range is omitted it
 /// follows the previous segment for the shot's planned duration.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 pub struct Segment {
     pub shot_id: String,
     #[serde(default)]
@@ -278,7 +297,8 @@ pub struct Segment {
     pub to_frame: Option<u32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 #[serde(rename_all = "snake_case")]
 pub enum TakeStatus {
     Pending,
@@ -286,7 +306,8 @@ pub enum TakeStatus {
     ChangesRequested,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 pub struct Take {
     pub id: String,
     pub asset_id: String,
@@ -296,10 +317,12 @@ pub struct Take {
     pub comments: Vec<Comment>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 pub struct Comment {
     pub id: String,
     /// Media time in the source video.
+    #[ts(type = "number")]
     pub at_ms: u64,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -307,7 +330,8 @@ pub struct Comment {
 }
 
 /// Rectangle in ten-thousandths of the frame size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 pub struct ReviewRegion {
     pub left: u16,
     pub top: u16,
@@ -315,7 +339,10 @@ pub struct ReviewRegion {
     pub bottom: u16,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema, TS,
+)]
+#[ts(export)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackRole {
     /// A user-defined track.
@@ -331,7 +358,8 @@ pub enum TrackRole {
     Reference,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 pub struct Track {
     pub id: String,
     pub title: String,
@@ -346,7 +374,8 @@ pub struct Track {
 
 /// A card on a track. It covers the shots from `shot_id` to `end_shot_id` in edit order, or one
 /// frame of `shot_id` when `offset_frames` is set.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[ts(export)]
 pub struct TrackEntry {
     pub id: String,
     pub shot_id: String,

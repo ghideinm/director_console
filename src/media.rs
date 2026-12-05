@@ -459,8 +459,8 @@ fn extract_frame(video: &Path, index: u32, output: &Path) -> Result<()> {
         .args([
             "-vf",
             &format!("select=eq(n\\,{index})"),
-            "-vsync",
-            "0",
+            "-fps_mode",
+            "passthrough",
             "-frames:v",
             "1",
             "-f",

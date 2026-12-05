@@ -114,7 +114,6 @@ export class BrowserPage {
     }, '连接浏览器', this.signal);
     await this.send('Runtime.enable');
     await this.send('Page.enable');
-    await this.send('Page.setInterceptFileChooserDialog', { enabled: true });
   }
 
   async send(method, params = {}) {
@@ -165,10 +164,4 @@ export class BrowserPage {
     await this.evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
   }
 
-  async upload(kind, path) {
-    await this.click(`[data-action="upload"][data-kind="${kind}"]`);
-    const { root } = await this.send('DOM.getDocument');
-    const { nodeId } = await this.send('DOM.querySelector', { nodeId: root.nodeId, selector: 'input[type="file"]' });
-    await this.send('DOM.setFileInputFiles', { nodeId, files: [path] });
-  }
 }

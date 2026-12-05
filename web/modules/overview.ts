@@ -1,28 +1,59 @@
-import { HOOK_TARGET_SHOTS, assetById, batchToneIndex, characterPrimaryImage, mediaUrl, projectBatches, referenceImage, reviewOwnerShot, reviewedTake, shotHandoffInfo, timedShots } from './project.js';
-import type { Project, Shot, TimedShot } from './project.js';
-import { hookedCardsSection } from './custom-tracks.js';
-import { timelineAttributes } from './timeline-panel.js';
-import type { TimelineTarget } from './timeline-panel.js';
+/** The overview timeline: every track laid out against the shots in edit order. */
+
+import { Html, frameSeconds, html, info, markdown, stagePlaceholder, timecode } from './html.js';
+import {
+  assetById, assets, batchOf, batchReady, batchTone, characterPortrait, entriesCovering, latestTake, mediaUrl,
+  segmentRanges, selectedTake, shotCharacters, shotReferences, statusClass, statuses, takeCode, timedShots,
+} from './model.js';
+import type { Asset, Batch, Project, Shot, TimedShot, Track, TrackEntry } from './model.js';
 import { transitionSpec } from './transitions.js';
-import { reviewVersionInfo, videoPlayer } from './review.js';
-import { escapeHtml, frameSeconds, noShots, shotDetails, stagePlaceholder, timecode } from './view.js';
+
+export type Target =
+  | { kind: 'entry'; track: string; id: string }
+  | { kind: 'track'; id: string }
+  | { kind: 'batch'; id: string }
+  | { kind: 'character'; id: string }
+  | { kind: 'characters' }
+  | { kind: 'locations' }
+  | { kind: 'scenes' }
+  | { kind: 'story' };
+
+export function openAttributes(target: Target): Html {
+  const track = 'track' in target ? target.track : undefined;
+  const id = 'id' in target ? target.id : undefined;
+  return html`data-action="open" data-kind="${target.kind}" ${id !== undefined && html`data-id="${id}"`} ${track !== undefined && html`data-track="${track}"`}`;
+}
+
+export function readTarget(element: HTMLElement): Target | undefined {
+  const { kind, id, track } = element.dataset;
+  switch (kind) {
+    case 'entry': return track && id ? { kind, track, id } : undefined;
+    case 'track': case 'batch': case 'character': return id ? { kind, id } : undefined;
+    case 'characters': case 'locations': case 'scenes': case 'story': return { kind };
+    default: return undefined;
+  }
+}
 
 const zoomFactors = [1, 1.25, 1.6, 2, 2.5, 3.2, 4, 5, 7, 10, 14];
 const lastZoomStep = zoomFactors.length - 1;
 
-function zoomLabel(step: number): string { return `${Math.round(zoomFactors[step] * 100)}%`; }
+function zoomLabel(step: number): string {
+  return `${Math.round(zoomFactors[step]! * 100)}%`;
+}
 
-function timelineRuler(durationMs: number, scale: number): { ticks: string; grid: string } {
+function ruler(durationMs: number, scale: number): { ticks: string; grid: string } {
   const ideal = Math.max(250, durationMs / scale / 6);
   const magnitude = 10 ** Math.floor(Math.log10(ideal));
   const interval = [1, 2, 3, 5, 10].map((size) => size * magnitude).find((value) => value >= ideal)!;
-  const tick = (at: number, edge = '') => `<span class="overview-tick${edge}" style="--start:${at / durationMs * 100}%">${timecode(Math.round(at), Math.round(at) % 1000 !== 0)}</span>`;
+  const tick = (at: number, edge = '') =>
+    html`<span class="overview-tick${edge}" style="--start:${at / durationMs * 100}%">${timecode(Math.round(at), Math.round(at) % 1000 !== 0)}</span>`.value;
   const ticks = [tick(0, ' first')];
   for (let at = interval; at < durationMs - interval / 2; at += interval) ticks.push(tick(at));
   ticks.push(tick(durationMs, ' last'));
   return { ticks: ticks.join(''), grid: `${Math.min(100, interval / durationMs * 100)}%` };
 }
 
+/** Changes the zoom in place, keeping the time under `clientX` (or the centre) fixed. */
 export function zoomOverview(root: HTMLElement, current: number, requested: number, clientX?: number): number {
   const next = Math.max(0, Math.min(lastZoomStep, requested));
   const viewport = root.querySelector<HTMLElement>('.overview-viewport');
@@ -33,235 +64,244 @@ export function zoomOverview(root: HTMLElement, current: number, requested: numb
   const visibleWidth = viewport.clientWidth - labelWidth;
   const anchor = clientX === undefined ? visibleWidth / 2
     : Math.max(0, Math.min(visibleWidth, clientX - viewport.getBoundingClientRect().left - viewport.clientLeft - labelWidth));
-  const prevScale = zoomFactors[current] || 1;
-  const prevTrackWidth = track.getBoundingClientRect().width;
-  const time = prevTrackWidth > 0 ? (viewport.scrollLeft + anchor) / prevTrackWidth : 0;
-  const scale = zoomFactors[next];
-  const nextTrackWidth = prevTrackWidth * (scale / prevScale);
-  const ruler = timelineRuler(Number(board.dataset.durationMs), scale);
+  const previousWidth = track.getBoundingClientRect().width;
+  const time = previousWidth > 0 ? (viewport.scrollLeft + anchor) / previousWidth : 0;
+  const scale = zoomFactors[next]!;
+  const nextWidth = previousWidth * (scale / (zoomFactors[current] || 1));
+  const layout = ruler(Number(board.dataset.durationMs), scale);
   board.style.setProperty('--overview-scale', String(scale));
-  board.style.setProperty('--overview-grid', ruler.grid);
-  track.innerHTML = ruler.ticks;
-  viewport.scrollLeft = next === 0 ? 0 : Math.max(0, time * nextTrackWidth - anchor);
-
+  board.style.setProperty('--overview-grid', layout.grid);
+  track.innerHTML = layout.ticks;
+  viewport.scrollLeft = next === 0 ? 0 : Math.max(0, time * nextWidth - anchor);
   const range = root.querySelector<HTMLInputElement>('#overview-zoom-range')!;
   range.value = String(next);
   range.setAttribute('aria-valuetext', zoomLabel(next));
   root.querySelector<HTMLOutputElement>('#overview-zoom-value')!.value = zoomLabel(next);
-  root.querySelector<HTMLButtonElement>('[data-action=overview-zoom-in]')!.disabled = next === lastZoomStep;
-  root.querySelector<HTMLButtonElement>('[data-action=overview-zoom-out]')!.disabled = next === 0;
-  root.querySelector('[data-action=overview-zoom-fit]')!.setAttribute('aria-pressed', String(next === 0));
+  root.querySelector<HTMLButtonElement>('[data-action=zoom-in]')!.disabled = next === lastZoomStep;
+  root.querySelector<HTMLButtonElement>('[data-action=zoom-out]')!.disabled = next === 0;
+  root.querySelector('[data-action=zoom-fit]')!.setAttribute('aria-pressed', String(next === 0));
   return next;
 }
 
-function trackPosition(start: number, end: number, total: number): string {
+/** Moves the position cursor to `frame` and optionally scrolls it into view. */
+export function showPosition(root: HTMLElement, project: Project, frame: number, reveal = false): string | undefined {
+  const timing = timedShots(project);
+  const total = timing.at(-1)?.end ?? 0;
+  const cursor = root.querySelector<HTMLElement>('[data-overview-cursor]');
+  const rulerTrack = root.querySelector<HTMLElement>('[data-timeline-ruler]');
+  if (!cursor || !rulerTrack || total <= 0) return undefined;
+  const position = Math.max(0, Math.min(total - 1, Math.floor(frame)));
+  const part = timing.find(({ end }) => position < end)!;
+  const share = position / total;
+  const text = `${timecode(Math.round(position / project.fps * 1000), true)} · ${part.shot.id}`;
+  cursor.style.setProperty('--position-share', String(share));
+  cursor.hidden = false;
+  const output = root.querySelector<HTMLOutputElement>('[data-overview-position]');
+  if (output) output.value = text;
+  const jump = root.querySelector<HTMLSelectElement>('#overview-shot-jump');
+  if (jump) jump.value = part.shot.id;
+  rulerTrack.setAttribute('aria-valuemax', String(total - 1));
+  rulerTrack.setAttribute('aria-valuenow', String(position));
+  rulerTrack.setAttribute('aria-valuetext', text);
+  if (reveal) {
+    const viewport = rulerTrack.closest<HTMLElement>('.overview-viewport')!;
+    const label = rulerTrack.parentElement!.querySelector<HTMLElement>('.overview-label')!;
+    const bounds = rulerTrack.getBoundingClientRect();
+    const left = viewport.getBoundingClientRect().left + viewport.clientLeft;
+    const firstVisible = left + label.getBoundingClientRect().width;
+    const lastVisible = left + viewport.clientWidth - 1;
+    const x = bounds.left + share * bounds.width;
+    if (x < firstVisible) viewport.scrollLeft += x - firstVisible;
+    else if (x > lastVisible) viewport.scrollLeft += x - lastVisible;
+  }
+  return part.shot.id;
+}
+
+/** Frame under a pointer position on the ruler. */
+export function frameAt(rulerTrack: HTMLElement, clientX: number, total: number): number {
+  const bounds = rulerTrack.getBoundingClientRect();
+  return Math.floor(Math.max(0, Math.min(0.999999, (clientX - bounds.left) / bounds.width)) * total);
+}
+
+function place(start: number, end: number, total: number): string {
   return `--start:${start / total * 100}%;--length:${(end - start) / total * 100}%`;
 }
 
-function overviewTrack(label: string, content: string, kind: string, target?: TimelineTarget, title = label): string {
-  const safeTitle = escapeHtml(title);
-  const name = escapeHtml(label);
-  const header = target
-    ? `<button type="button" class="overview-label overview-custom-label" ${timelineAttributes(target)} title="${safeTitle}">${name}</button>`
-    : `<div class="overview-label" title="${safeTitle}">${name}</div>`;
-  const ruler = kind === 'ruler' ? ' data-timeline-ruler tabindex="0" role="slider" aria-label="总览时间定位" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"' : '';
-  return `<div class="overview-row overview-${kind}">${header}<div class="overview-track"${ruler}>${content}</div></div>`;
+function row(label: Html, content: Html, kind: string, attributes: Html = html``): Html {
+  return html`<div class="overview-row overview-${kind}" ${attributes}>${label}<div class="overview-track" ${kind === 'ruler' && html`data-timeline-ruler tabindex="0" role="slider" aria-label="总览时间定位" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"`}>${content}</div></div>`;
 }
 
-function overviewItem(start: number, end: number, total: number, target: TimelineTarget, label: string, content: string, className: string, current = false): string {
-  const description = escapeHtml(label);
-  return `<button type="button" class="overview-segment ${className}" style="${trackPosition(start, end, total)}" ${timelineAttributes(target)} aria-current="${current}" aria-label="${description}" title="${description}">${content}</button>`;
+export function thumb(project: Project, asset: Asset, width = 160): Html {
+  return html`<img src="${mediaUrl(project, asset.id, width)}" alt="" loading="lazy" decoding="async">`;
 }
 
-function overviewShot(selectedShotId: string | undefined, { shot, start, end }: TimedShot, total: number, label: string, content: string, className: string, target: TimelineTarget = { kind: 'shot', id: shot.id }): string {
-  return overviewItem(start, end, total, target, label, content, className, selectedShotId === shot.id);
+function characterChips(project: Project, ids: readonly string[]): Html {
+  return html`${project.draft.characters.filter((character) => ids.includes(character.id)).map((character) => {
+    const portrait = characterPortrait(project, character);
+    return html`<span class="marker-char-chip">${portrait && thumb(project, portrait, 64)}${character.name}</span>`;
+  })}`;
 }
 
-function overviewCustomTracks(item: Project, timing: TimedShot[], total: number, selectedShotId?: string, tracks = item.custom_tracks): string {
-  if (!tracks.length) return '';
+function trackRow(project: Project, track: Track, timing: TimedShot[], total: number, selected?: string): Html {
   const byShot = new Map(timing.map((part) => [part.shot.id, part]));
-  const byCharacter = new Map(item.draft.characters.map((c) => [c.id, c]));
-  const rows = tracks.map((track) => {
-    const id = escapeHtml(track.id);
-    const name = escapeHtml(track.title);
-    const markers = track.entries.flatMap((entry) => {
-      const part = byShot.get(entry.shot_id);
-      if (!part) return [];
-      const endPart = entry.end_shot_id ? byShot.get(entry.end_shot_id) : undefined;
-      const point = entry.offset_frames != null && !endPart;
-      const start = part.start + (point ? (entry.offset_frames ?? 0) : 0);
-      const end = point ? start : (endPart ? Math.max(part.end, endPart.end) : part.end);
-      const primaryImgId = entry.image_asset_id ?? entry.image_asset_ids?.[0];
-      const asset = primaryImgId ? assetById(item, primaryImgId) : undefined;
-      const art = asset ? `<img src="${escapeHtml(mediaUrl(item, asset.id, 160))}" alt="" loading="lazy" decoding="async">` : '';
-      const hasAudio = (entry.audio_asset_ids?.length ?? 0) > 0;
-      const hasVideo = (entry.video_asset_ids?.length ?? 0) > 0;
-      const charIds = entry.character_ids ?? [];
-      const charChips = charIds.map((cid) => {
-        const ch = byCharacter.get(cid);
-        if (!ch) return '';
-        const thumb = characterPrimaryImage(item, ch);
-        return `<span class="marker-char-chip">${thumb ? `<img src="${escapeHtml(mediaUrl(item, thumb.id, 64))}" alt="" loading="lazy" decoding="async">` : ''}${escapeHtml(ch.name)}</span>`;
-      }).join('');
-      const badge = `${hasAudio ? '<span class="marker-icon">🔊</span>' : ''}${hasVideo ? '<span class="marker-icon">🎬</span>' : ''}`;
-      const spanText = endPart ? `${entry.shot_id}→${endPart.shot.id}` : (point ? `${entry.shot_id} · 第 ${entry.offset_frames} 帧` : `${entry.shot_id} · 整镜`);
-      const label = `${track.title} · ${spanText}${entry.label ? ` · ${entry.label}` : ''}${asset ? ` · ${asset.name}` : ''}`;
-      const inner = charChips
-        ? `${art}${badge}${charChips}${entry.label ? `<span>${escapeHtml(entry.label)}</span>` : ''}`
-        : `${art}${badge}<span>${escapeHtml(entry.label || (point ? '◆' : entry.shot_id))}</span>`;
-      const toneClass = hasVideo ? ' has-video' : hasAudio && !asset ? ' has-audio' : charIds.length && !asset ? ' has-char' : endPart ? ' is-span' : '';
-      return overviewItem(start, end, total,
-        { kind: 'custom', id: track.id, shotId: entry.shot_id, entryId: entry.id }, label,
-        inner,
-        `overview-custom-marker${point ? ' overview-point' : ''}${asset ? ' has-image' : ''}${toneClass}`,
-        selectedShotId === entry.shot_id);
-    }).join('');
-    return `<div class="overview-row overview-custom" data-track-id="${id}"><button type="button" class="overview-label overview-custom-label"
-      ${timelineAttributes({ kind: 'custom', id: track.id })} title="编辑轨道 ${name}">${name}</button><div class="overview-track">${markers || '<span class="overview-empty-track">点击左侧添加卡片</span>'}</div></div>`;
-  }).join('');
-  return `<div role="group" aria-label="轨道列表" class="overview-custom-tracks">${rows}</div>`;
+  const markers = track.entries.map((entry) => {
+    const part = byShot.get(entry.shot_id);
+    if (!part) return '';
+    const endPart = entry.end_shot_id ? byShot.get(entry.end_shot_id) : undefined;
+    const point = entry.offset_frames !== null && !endPart;
+    const start = endPart ? Math.min(part.start, endPart.start) : part.start + (point ? entry.offset_frames! : 0);
+    const end = point ? start : endPart ? Math.max(part.end, endPart.end) : part.end;
+    const image = assets(project, entry.image_asset_ids).find((asset) => asset.kind === 'image');
+    const span = endPart ? `${entry.shot_id}→${endPart.shot.id}` : point ? `${entry.shot_id} · 第 ${entry.offset_frames} 帧` : entry.shot_id;
+    const label = [track.title, span, entry.label, image?.name].filter(Boolean).join(' · ');
+    const tone = entry.video_asset_ids.length ? ' has-video'
+      : entry.audio_asset_ids.length && !image ? ' has-audio'
+        : entry.character_ids.length && !image ? ' has-char' : endPart ? ' is-span' : '';
+    return html`<button type="button" class="overview-segment overview-custom-marker${point ? ' overview-point' : ''}${image ? ' has-image' : ''}${tone}"
+      style="${place(start, end, total)}" ${openAttributes({ kind: 'entry', track: track.id, id: entry.id })}
+      aria-current="${selected === entry.shot_id}" aria-label="${label}" title="${label}">
+      ${image && thumb(project, image)}${entry.audio_asset_ids.length > 0 && html`<span class="marker-icon">🔊</span>`}${entry.video_asset_ids.length > 0 && html`<span class="marker-icon">🎬</span>`}
+      ${characterChips(project, entry.character_ids)}<span>${entry.label || (entry.character_ids.length ? '' : point ? '◆' : entry.shot_id)}</span></button>`;
+  });
+  const label = html`<button type="button" class="overview-label overview-custom-label" ${openAttributes({ kind: 'track', id: track.id })} title="${track.title}">${track.title}</button>`;
+  return row(label, html`${markers}`, 'custom', html`data-track-id="${track.id}"`);
 }
 
-export function bindOverviewMarkers(root: HTMLElement): (() => void) | undefined {
-  const board = root.querySelector<HTMLElement>('.overview-board');
-  if (!board) return;
-  for (const row of board.querySelectorAll<HTMLElement>('.overview-custom')) {
-    row.style.setProperty('--entry-lanes', '1');
-    for (const marker of row.querySelectorAll<HTMLElement>('.overview-custom-marker')) {
-      marker.style.setProperty('--entry-lane', '0');
-    }
-  }
-  return undefined;
-}
-
-function overviewDetail(item: Project, shot: Shot): string {
-  const owner = reviewOwnerShot(item, shot);
-  const inherited = owner.id !== shot.id;
-  const take = reviewedTake(owner);
-  const asset = take && assetById(item, take.asset_id);
-  const art = referenceImage(item, shot) ?? (inherited ? referenceImage(item, owner) : undefined);
-  const handoff = shotHandoffInfo(item, shot);
-  const handoffPill = handoff.batchId
-    ? `<span class="shot-batch-pill batch-tone-${batchToneIndex(handoff.batchId)}">${escapeHtml(handoff.batchId)}${handoff.upstreamId ? ` · 接 ${escapeHtml(handoff.upstreamId)}` : ' · 起点'}</span>`
-    : handoff.upstreamId
-      ? `<span class="shot-batch-pill batch-tone-0">接 ${escapeHtml(handoff.upstreamId)}</span>`
-      : '';
-  const handoffBtn = handoff.upstreamId
-    ? `<button type="button" class="button" data-action="extract-handoff-frame" data-shot-id="${escapeHtml(shot.id)}" ${handoff.upstreamApproved ? '' : 'disabled'} title="${escapeHtml(handoff.upstreamApproved ? `提取 ${handoff.upstreamId} 已通过视频的尾帧作为本镜首帧` : `等待上游 ${handoff.upstreamId} 审核通过`)}">${handoff.upstreamApproved ? `取 ${escapeHtml(handoff.upstreamId)} 尾帧作首帧` : `等 ${escapeHtml(handoff.upstreamId)} 审过`}</button>`
-    : '';
-  const buttons = `${handoffBtn}<button type="button" class="button" data-action="overview-edit" data-id="${escapeHtml(shot.id)}">编辑分镜</button>
-    <button type="button" class="button button-primary" data-action="overview-review" data-id="${escapeHtml(shot.id)}" ${take ? `data-take="${escapeHtml(take.id)}"` : ''}>打开审查</button>`;
-  return `<section class="overview-detail" aria-labelledby="overview-shot-title">
-    <div class="panel-heading overview-detail-heading"><div class="heading-detail"><span class="shot-code">${escapeHtml(shot.id)}</span>${handoffPill}<h2 id="overview-shot-title">${escapeHtml(shot.title)}</h2>
-    ${reviewVersionInfo(owner, take)}</div><div class="actions">${buttons}</div></div>
-    ${handoff.note ? `<p class="meta overview-handoff-note">接力要点：${escapeHtml(handoff.note)}</p>` : ''}
-    ${hookedCardsSection(item, HOOK_TARGET_SHOTS, shot.id)}
-    <div class="overview-detail-body"><div class="stage">${take && asset ? videoPlayer(item, owner, take, asset, art)
-      : art ? `<img src="${escapeHtml(mediaUrl(item, art.id))}" alt="${escapeHtml(shot.title)}参考图">`
-      : stagePlaceholder('暂无参考图和视频', '打开镜头可添加素材')}</div>
-      <div class="overview-detail-notes">${shotDetails(item, shot)}</div></div></section>`;
-}
-
-function overviewPlanning(item: Project): string {
-  const groups = [
-    { kind: 'story', label: '剧情', count: item.draft.outline.trim() ? 1 : 0 },
-    { kind: 'locations', label: '场景', count: item.draft.locations.length },
-    { kind: 'scenes', label: '场次', count: item.draft.scenes.length },
-    { kind: 'characters', label: '角色卡', count: item.draft.characters.length },
-  ] as const;
-  return `<section class="overview-planning" aria-label="前期设定"><div class="actions">
-    ${groups.map(({ kind, label, count }) => `<button class="button" type="button" ${timelineAttributes({ kind })}>
-      <span>${label}</span> <span class="meta">${count}</span></button>`).join('')}</div></section>`;
-}
-
-export function overviewView(item: Project, shot: Shot | undefined, zoom: number, highlightedBatchId: string | null = null): string {
-  const selectedShotId = shot?.id;
-  const timing = timedShots(item);
-  const total = timing.at(-1)?.end ?? 0;
-  const add = '<button type="button" class="button" data-action="timeline-add">＋ 添加</button>';
-  if (!total) return `<main class="overview" data-project="${escapeHtml(item.id)}">
-    <div class="panel-heading"><h1>${escapeHtml(item.title)}</h1>${add}</div>
-    ${overviewPlanning(item)}
-    ${item.custom_tracks.length ? `<div class="overview-viewport"><div class="overview-board">${overviewCustomTracks(item, timing, 1)}</div></div>` : ''}
-    ${noShots(item.draft.scenes.length ? '打开场次，为已有场次添加分镜。' : '先建立场景和场次，再添加分镜。')}</main>`;
-  const durationMs = total / item.fps * 1000;
-  const scale = zoomFactors[zoom];
-  const ruler = timelineRuler(durationMs, scale);
-  const batches = projectBatches(item);
-  const activeBatch = highlightedBatchId && batches.some((b) => b.id === highlightedBatchId) ? highlightedBatchId : null;
-  const batchBar = batches.length
-    ? `<div class="overview-batch-bar" role="group" aria-label="生成批次接力链"><span class="meta">接力批次</span>${batches.map((b) => {
-      const pressed = activeBatch === b.id;
-      const chainText = b.shots.map((s) => s.id).join(' → ');
-      return `<button type="button" class="shot-batch-pill batch-tone-${b.tone}${pressed ? ' is-active' : ''}" data-action="toggle-batch-highlight" data-batch-id="${escapeHtml(b.id)}" aria-pressed="${pressed}" title="${escapeHtml(`${b.id}：${chainText}（点击高亮整条接力链）`)}">${escapeHtml(b.id)} <span class="batch-count">${b.shots.length}镜</span></button>`;
-    }).join('')}${activeBatch ? '<button type="button" class="button button-small button-quiet" data-action="toggle-batch-highlight" data-batch-id="">取消高亮</button>' : ''}</div>`
-    : '';
-  const clips = timing.map((part) => {
-    const { shot } = part;
-    const handoff = shotHandoffInfo(item, shot);
-    const inActiveBatch = activeBatch !== null && handoff.batchId === activeBatch;
-    const dimmed = activeBatch !== null && !inActiveBatch;
-    const stepText = inActiveBatch && handoff.indexInChain >= 0 ? `${handoff.indexInChain + 1}/${handoff.chain.length}` : '';
-    const badge = handoff.batchId
-      ? `<span class="shot-batch-pill batch-tone-${batchToneIndex(handoff.batchId)}">${escapeHtml(handoff.batchId)}${stepText ? ` ${stepText}` : handoff.upstreamId ? `·接${escapeHtml(handoff.upstreamId)}` : '·起'}</span>`
-      : handoff.upstreamId
-        ? `<span class="shot-batch-pill batch-tone-0">接${escapeHtml(handoff.upstreamId)}</span>`
-        : '';
-    const stateTag = handoff.upstreamId
-      ? (handoff.upstreamApproved
-        ? '<span class="shot-handoff-state is-ready">可接力</span>'
-        : `<span class="shot-handoff-state is-blocked">等${escapeHtml(handoff.upstreamId)}</span>`)
-      : '';
-    const tipExtra = [
-      handoff.batchId ? `批次 ${handoff.batchId}` : '',
-      handoff.upstreamId ? (handoff.upstreamApproved ? `接 ${handoff.upstreamId}（上游已审过，可接力）` : `接 ${handoff.upstreamId}（等待上游审核通过）`) : '',
-      handoff.note,
-    ].filter(Boolean).join(' · ');
-    const clipClass = [
-      'overview-clip',
-      handoff.batchId ? `has-batch batch-border-${batchToneIndex(handoff.batchId)}` : '',
-      handoff.upstreamId && !handoff.upstreamApproved ? 'is-handoff-blocked' : '',
-      inActiveBatch ? 'is-batch-highlighted' : '',
-      dimmed ? 'is-batch-dimmed' : '',
-    ].filter(Boolean).join(' ');
-    return overviewShot(selectedShotId, part, total, `${shot.id} · ${shot.title} · ${frameSeconds(shot.duration_frames, item.fps)} 秒${tipExtra ? ` · ${tipExtra}` : ''}`,
-      `<span class="clip-top"><strong>${escapeHtml(shot.id)}</strong>${badge}${stateTag}</span><span class="clip-title">${escapeHtml(shot.title)}</span>`, clipClass);
-  }).join('') + timing.slice(1).map((part, idx) => {
-    const prev = timing[idx]!.shot;
-    const { shot, start } = part;
+function shotRow(project: Project, timing: TimedShot[], total: number, selected: string | undefined, highlight: string | null): Html {
+  const clips = timing.map(({ shot, start, end }) => {
+    const batch = batchOf(project, shot.id);
+    const step = batch ? batch.segments.findIndex((segment) => segment.shot_id === shot.id) + 1 : 0;
+    const dimmed = highlight !== null && batch?.id !== highlight;
+    const tone = batch && batchTone(batch.id);
+    const label = `${shot.id} · ${shot.title} · ${frameSeconds(shot.duration_frames, project.fps)} 秒${batch ? ` · 批次 ${batch.id} 第 ${step}/${batch.segments.length} 段` : ''}`;
+    return html`<button type="button" class="overview-segment overview-clip${batch ? ` has-batch batch-border-${tone}` : ''}${batch && highlight === batch.id ? ' is-batch-highlighted' : ''}${dimmed ? ' is-batch-dimmed' : ''}"
+      style="${place(start, end, total)}" data-action="select-shot" data-id="${shot.id}" aria-current="${selected === shot.id}" aria-label="${label}" title="${label}">
+      <span class="clip-top"><strong>${shot.id}</strong>${batch && html`<span class="shot-batch-pill batch-tone-${tone}">${batch.id} ${step}/${batch.segments.length}</span>`}</span>
+      <span class="clip-title">${shot.title}</span></button>`;
+  });
+  const cuts = timing.slice(1).map(({ shot, start }, index) => {
     const transition = shot.transition_in;
     const spec = transitionSpec(transition?.kind);
-    const active = !!transition && (transition.kind !== 'cut' || !!transition.note);
-    const dur = transition?.duration_frames ? ` · ${transition.duration_frames}帧` : '';
-    const note = transition?.note ? ` · ${transition.note}` : '';
-    const tip = `${prev.id} → ${shot.id} · ${spec.name} (${spec.en})${dur}${note}（点击设置转场）`;
-    return `<button type="button" class="overview-cut-badge tone-${spec.tone}${active ? ' is-set' : ''}" style="--at:${start / total * 100}%" ${timelineAttributes({ kind: 'transition', shotId: shot.id })} title="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}">${escapeHtml(active ? spec.badge : '切')}</button>`;
-  }).join('');
-  const pending = timing.filter(({ shot }) => reviewOwnerShot(item, shot).takes.some((take) => take.status === 'pending')).length;
-  const selected = timing.filter(({ shot }) => reviewOwnerShot(item, shot).selected_take_id).length;
-  const jumpOptions = timing.map(({ shot }) => {
-    const label = `${shot.id} · ${shot.title}`;
-    return `<option value="${escapeHtml(shot.id)}" ${shot.id === selectedShotId ? 'selected' : ''}>${escapeHtml(label)}</option>`;
-  }).join('');
-  const isHeaderTrack = (t: Project['custom_tracks'][number]) => t.id === 'track-story' || t.id === 'track-scenes' || t.title === '剧情' || t.title === '场次';
-  const headerTracks = item.custom_tracks.filter(isHeaderTrack).sort((a, b) => {
-    const rank = (t: Project['custom_tracks'][number]) => (t.id === 'track-story' || t.title === '剧情') ? 0 : 1;
-    return rank(a) - rank(b);
+    const set = !!transition && (transition.kind !== 'cut' || !!transition.note);
+    const tip = [`${timing[index]!.shot.id} → ${shot.id}`, `${spec.name} (${spec.en})`, transition?.duration_frames ? `${transition.duration_frames}帧` : '', transition?.note ?? '']
+      .filter(Boolean).join(' · ');
+    return html`<span class="overview-cut-badge tone-${spec.tone}${set ? ' is-set' : ''}" style="--at:${start / total * 100}%" title="${tip}" aria-label="${tip}">${set ? spec.badge : '切'}</span>`;
   });
-  const bodyTracks = item.custom_tracks.filter((t) => !isHeaderTrack(t));
-  return `<main class="overview" data-project="${escapeHtml(item.id)}"><div class="panel-heading overview-heading"><div><h1>${escapeHtml(item.title)}</h1>
-    <p class="overview-summary"><span>${item.custom_tracks.length} 轨</span><span>${timing.length} 镜</span><span>${timecode(durationMs)}</span><span>${item.fps} fps</span><span>待审 ${pending} 镜</span><span>已选 ${selected} 镜</span></p></div>
-    <div class="overview-controls"><select id="overview-shot-jump" aria-label="按镜号定位">${jumpOptions}</select><output data-overview-position aria-label="当前时间定位"></output><div class="overview-zoom" role="group" aria-label="时间轴缩放">
-      <button type="button" class="button button-small" data-action="overview-zoom-out" aria-label="缩小时间轴" ${zoom === 0 ? 'disabled' : ''}>−</button>
-      <input type="range" id="overview-zoom-range" min="0" max="${lastZoomStep}" value="${zoom}" aria-label="缩放倍率" aria-valuetext="${zoomLabel(zoom)}">
-      <button type="button" class="button button-small" data-action="overview-zoom-in" aria-label="放大时间轴" ${zoom === lastZoomStep ? 'disabled' : ''}>+</button>
-      <output id="overview-zoom-value" for="overview-zoom-range">${zoomLabel(zoom)}</output>
-      <button type="button" class="button button-small" data-action="overview-zoom-fit" aria-pressed="${zoom === 0}">全览</button></div>
-      <button class="button button-small" type="button" ${timelineAttributes({ kind: 'characters' })}>角色卡库</button>
-      <button class="button button-small" type="button" ${timelineAttributes({ kind: 'custom' })}>＋ 轨道</button>${add}</div></div>
-    ${batchBar}
-    <div class="overview-viewport" aria-label="全片时间轴" role="region" tabindex="0"><div class="overview-board" data-duration-ms="${durationMs}" style="--overview-scale:${scale};--overview-grid:${ruler.grid}">
-      ${overviewTrack('时间', ruler.ticks, 'ruler')}${overviewCustomTracks(item, timing, total, selectedShotId, headerTracks)}${overviewTrack('分镜', clips, 'clips', { kind: 'shots' })}${overviewCustomTracks(item, timing, total, selectedShotId, bodyTracks)}
+  return row(html`<div class="overview-label">分镜</div>`, html`${clips}${cuts}`, 'clips');
+}
+
+function batchBar(project: Project, highlight: string | null): Html {
+  if (!project.batches.length) return html``;
+  return html`<div class="overview-batch-bar" role="group" aria-label="生成批次"><span class="meta">生成批次</span>${project.batches.map((batch) => {
+    const take = selectedTake(batch) ?? latestTake(batch);
+    const ready = batchReady(project, batch);
+    const tip = `${batch.title}：${batch.segments.map((segment) => segment.shot_id).join(' → ')}${batch.after ? `（接 ${batch.after}${ready ? '' : '，等待上游通过'}）` : ''}${take ? ` · ${takeCode(take)} ${statuses[take.status]}` : ' · 尚无视频'}`;
+    return html`<button type="button" class="shot-batch-pill batch-tone-${batchTone(batch.id)}${highlight === batch.id ? ' is-active' : ''}" ${openAttributes({ kind: 'batch', id: batch.id })}
+      aria-pressed="${highlight === batch.id}" title="${tip}">${batch.after && html`<span aria-hidden="true">↳</span>`}${batch.id} <span class="batch-count">${batch.segments.length}镜</span>${take && html` <span class="status-${statusClass(take.status)}">${takeCode(take)}</span>`}</button>`;
+  })}</div>`;
+}
+
+function planning(project: Project): Html {
+  const groups = [
+    { kind: 'story', label: '剧情', count: project.draft.outline.trim() ? 1 : 0 },
+    { kind: 'locations', label: '场景', count: project.draft.locations.length },
+    { kind: 'scenes', label: '场次', count: project.draft.scenes.length },
+    { kind: 'characters', label: '角色', count: project.draft.characters.length },
+  ] as const;
+  return html`<section class="overview-planning" aria-label="前期设定"><div class="actions">${groups.map(({ kind, label, count }) =>
+    html`<button class="button" type="button" ${openAttributes({ kind })}><span>${label}</span> <span class="meta">${count}</span></button>`)}</div></section>`;
+}
+
+export function overviewView(project: Project, shot: Shot | undefined, zoom: number, highlight: string | null): Html {
+  const timing = timedShots(project);
+  const total = timing.at(-1)?.end ?? 0;
+  if (!total) {
+    return html`<main class="overview" data-project="${project.id}"><div class="panel-heading"><h1>${project.title}</h1></div>${planning(project)}
+      <div class="empty-state"><h2>还没有分镜</h2><p>在 Agent 中通过 MCP 写入草稿后，这里会显示时间轴。</p></div></main>`;
+  }
+  const durationMs = total / project.fps * 1000;
+  const scale = zoomFactors[zoom]!;
+  const layout = ruler(durationMs, scale);
+  const header = project.tracks.filter((track) => track.role === 'story' || track.role === 'scenes')
+    .sort((a, b) => (a.role === 'story' ? 0 : 1) - (b.role === 'story' ? 0 : 1));
+  const body = project.tracks.filter((track) => !header.includes(track));
+  const pending = project.batches.filter((batch) => batch.takes.some((take) => take.status === 'pending')).length;
+  const selectedCount = project.batches.filter((batch) => batch.selected_take_id).length;
+  const current = shot ?? timing[0]!.shot;
+  return html`<main class="overview" data-project="${project.id}"><div class="panel-heading overview-heading"><div><h1>${project.title}</h1>
+    <p class="overview-summary"><span>${timing.length} 镜</span><span>${project.batches.length} 批次</span><span>${timecode(durationMs)}</span><span>${project.fps} fps</span><span>待审 ${pending} 批</span><span>已选 ${selectedCount} 批</span></p></div>
+    <div class="overview-controls"><select id="overview-shot-jump" aria-label="按镜号定位">${timing.map(({ shot: item }) =>
+      html`<option value="${item.id}" ${item.id === current.id && 'selected'}>${item.id} · ${item.title}</option>`)}</select>
+      <output data-overview-position aria-label="当前时间定位"></output>
+      <div class="overview-zoom" role="group" aria-label="时间轴缩放">
+        <button type="button" class="button button-small" data-action="zoom-out" aria-label="缩小时间轴" ${zoom === 0 && 'disabled'}>−</button>
+        <input type="range" id="overview-zoom-range" min="0" max="${lastZoomStep}" value="${zoom}" aria-label="缩放倍率" aria-valuetext="${zoomLabel(zoom)}">
+        <button type="button" class="button button-small" data-action="zoom-in" aria-label="放大时间轴" ${zoom === lastZoomStep && 'disabled'}>+</button>
+        <output id="overview-zoom-value" for="overview-zoom-range">${zoomLabel(zoom)}</output>
+        <button type="button" class="button button-small" data-action="zoom-fit" aria-pressed="${zoom === 0}">全览</button></div>
+      <button class="button button-small" type="button" ${openAttributes({ kind: 'characters' })}>角色</button></div></div>
+    ${batchBar(project, highlight)}
+    <div class="overview-viewport" aria-label="全片时间轴" role="region" tabindex="0"><div class="overview-board" data-duration-ms="${durationMs}" style="--overview-scale:${scale};--overview-grid:${layout.grid}">
+      ${row(html`<div class="overview-label">时间</div>`, new Html(layout.ticks), 'ruler')}
+      ${header.map((track) => trackRow(project, track, timing, total, shot?.id))}
+      ${shotRow(project, timing, total, shot?.id, highlight)}
+      ${body.map((track) => trackRow(project, track, timing, total, shot?.id))}
       <span class="overview-cursor" data-overview-cursor hidden aria-hidden="true"></span>
-    </div></div>${overviewDetail(item, shot ?? timing[0]!.shot)}</main>`;
+    </div></div>${shotDetail(project, current)}</main>`;
+}
+
+/** A gallery of image thumbnails that open the full-size preview. */
+export function gallery(project: Project, images: Asset[], primary = false): Html {
+  if (!images.length) return html``;
+  return html`<div class="reference-gallery" data-gallery>${images.map((asset, index) => html`<figure class="reference-card">
+    <button type="button" class="reference-thumb" data-action="preview" data-url="${mediaUrl(project, asset.id)}" data-name="${asset.name}" aria-label="预览 ${asset.name}">${thumb(project, asset, 320)}</button>
+    <figcaption><span class="reference-name" title="${asset.name}">${asset.name}</span>${primary && index === 0 && html`<span class="reference-primary">主图</span>`}</figcaption></figure>`)}</div>`;
+}
+
+export function entryCard(project: Project, track: Track, entry: TrackEntry): Html {
+  const span = entry.end_shot_id ? `${entry.shot_id}–${entry.end_shot_id}` : entry.offset_frames !== null ? `${entry.shot_id} · 第 ${entry.offset_frames} 帧` : entry.shot_id;
+  const notes = entry.notes.map((note) => (note.title.trim() ? `### ${note.title.trim()}\n${note.content}` : note.content)).join('\n\n');
+  return html`<div class="hooked-card-item"><div class="hooked-card-head"><span class="hooked-card-title">${entry.label || span}</span><span class="meta">${track.title} · ${span}</span>
+      <button type="button" class="button button-small button-quiet" ${openAttributes({ kind: 'entry', track: track.id, id: entry.id })}>查看</button></div>
+    ${gallery(project, assets(project, entry.image_asset_ids))}
+    ${entry.character_ids.length > 0 && html`<div class="hooked-card-chars">${characterChips(project, entry.character_ids)}</div>`}
+    ${markdown(notes)}
+    ${assets(project, entry.audio_asset_ids).map((asset) => html`<audio controls preload="metadata" class="hooked-card-audio" src="${mediaUrl(project, asset.id)}" aria-label="${asset.name}"></audio>`)}
+    ${assets(project, entry.video_asset_ids).map((asset) => html`<video controls preload="metadata" src="${mediaUrl(project, asset.id)}" aria-label="${asset.name}"></video>`)}</div>`;
+}
+
+/** A shot's source frames within its batch and its position in the generation order. */
+export function batchWindow(project: Project, batch: Batch, shotId: string): { from: number; to: number; step: number } {
+  const index = Math.max(0, batch.segments.findIndex((segment) => segment.shot_id === shotId));
+  const [from, to] = segmentRanges(project, batch)[index]!;
+  return { from, to, step: index + 1 };
+}
+
+function shotDetail(project: Project, shot: Shot): Html {
+  const batch = batchOf(project, shot.id);
+  const take = batch && (selectedTake(batch) ?? latestTake(batch));
+  const video = take && assetById(project, take.asset_id);
+  const references = shotReferences(project, shot.id);
+  const scene = project.draft.scenes.find((item) => item.id === shot.scene_id);
+  const location = project.draft.locations.find((item) => item.id === scene?.location_id);
+  const window = batch && batchWindow(project, batch, shot.id);
+  const cards = entriesCovering(project, shot.id)
+    .filter(({ track }) => track.show_in_shot_detail && !['story', 'scenes', 'cast', 'reference'].includes(track.role));
+  const stage = video && window
+    ? html`<video controls preload="metadata" playsinline data-start-frame="${window.from}" src="${mediaUrl(project, video.id)}" ${references[0] && html`poster="${mediaUrl(project, references[0].id)}"`} aria-label="${batch!.id} ${takeCode(take!)}"></video>`
+    : references[0] ? html`<img src="${mediaUrl(project, references[0].id)}" alt="${shot.title}参考图">` : stagePlaceholder('暂无参考图和视频', 'Agent 通过 MCP 添加素材后会显示在这里');
+  return html`<section class="overview-detail" aria-labelledby="overview-shot-title">
+    <div class="panel-heading overview-detail-heading"><div class="heading-detail"><span class="shot-code">${shot.id}</span>
+      ${batch && window && html`<span class="shot-batch-pill batch-tone-${batchTone(batch.id)}">${batch.id} · 第 ${window.step}/${batch.segments.length} 段${batch.after ? ` · 接 ${batch.after}` : ''}</span>`}
+      <h2 id="overview-shot-title">${shot.title}</h2>
+      ${take && html`<span class="pill status-${statusClass(take.status)}">${takeCode(take)} · ${statuses[take.status]}${batch!.selected_take_id === take.id ? ' · 选用' : ''}</span>`}</div>
+      <div class="actions">${batch && html`<button type="button" class="button" ${openAttributes({ kind: 'batch', id: batch.id })}>批次详情</button>`}
+        <button type="button" class="button button-primary" data-action="review-shot" data-id="${shot.id}" ${!batch?.takes.length && 'disabled'}>打开审查</button></div></div>
+    <div class="overview-detail-body"><div class="stage">${stage}</div>
+      <div class="overview-detail-notes"><section class="inspector-section">${info('场景', location?.name ?? '')}${info('画面动作', shot.action)}${info('机位与镜头运动', shot.camera)}
+        ${shot.reference_requirements.length > 0 && info('所需画面', shot.reference_requirements.join('\n'))}
+        ${shotCharacters(project, shot.id).length > 0 && html`<div class="info-block"><div class="info-label">出场角色</div><div class="hooked-card-chars">${characterChips(project, shotCharacters(project, shot.id).map((character) => character.id))}</div></div>`}
+        ${references.length > 0 && html`<div class="info-block"><div class="info-label">参考图</div>${gallery(project, references, true)}</div>`}
+        ${cards.length > 0 && html`<section class="hooked-cards-section" aria-label="本镜资料">${cards.map(({ track, entry }) => entryCard(project, track, entry))}</section>`}
+      </section></div></div></section>`;
 }

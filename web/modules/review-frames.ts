@@ -1,9 +1,10 @@
-import { timecode } from './view.js';
+import { timecode } from './html.js';
 
 const frameTables = new Map<string, Promise<number[]>>();
 const maxCachedAssets = 8;
 
-function loadFrames(source: string): Promise<number[]> {
+/** Presentation times (µs) of every frame of a video, cached per source. */
+export function loadFrames(source: string): Promise<number[]> {
   let table = frameTables.get(source);
   if (table) frameTables.delete(source);
   else {
@@ -20,7 +21,15 @@ function loadFrames(source: string): Promise<number[]> {
   return table;
 }
 
-function frameAt(times: number[], mediaUs: number): number {
+/** Seconds to seek to for frame `index`: a whole millisecond inside the frame when possible. */
+export function frameSeconds(times: number[], index: number): number {
+  const at = times[index]!;
+  const next = times[index + 1] ?? at + 1_000;
+  const aligned = Math.ceil(at / 1000) * 1000;
+  return (aligned < next ? aligned : (at + next) / 2) / 1_000_000;
+}
+
+export function frameAt(times: number[], mediaUs: number): number {
   let lo = 0;
   let hi = times.length;
   while (lo < hi) {
@@ -77,15 +86,13 @@ export function bindReviewFrames(video: HTMLVideoElement, status: HTMLElement): 
     const base = target?.index ?? currentIndex();
     const index = directions.reduce((cursor, direction) => Math.max(first, Math.min(last, cursor + direction)), base);
     if (index === base && target) return;
-    const at = times![index];
+    const at = times![index]!;
     if (!target && !video.seeking && displayedUs !== undefined && Math.abs(at - displayedUs) <= 2) {
       report(index);
       return;
     }
     // A whole millisecond inside the frame survives existing timestamped comments.
-    const next = times![index + 1] ?? at + 1_000;
-    const aligned = Math.ceil(at / 1000) * 1000;
-    const seconds = (aligned < next ? aligned : (at + next) / 2) / 1_000_000;
+    const seconds = frameSeconds(times!, index);
     target = { index, seconds };
     status.textContent = `正在定位第 ${index - first + 1} 帧…`;
     window.clearTimeout(confirmation);

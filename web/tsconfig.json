@@ -9,5 +9,5 @@
     "rootDir": ".",
     "outDir": "dist"
   },
-  "include": ["app.ts", "modules/**/*.ts"]
+  "include": ["app.ts", "modules/**/*.ts", "generated/**/*.ts"]
 }
