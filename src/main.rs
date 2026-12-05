@@ -1,5 +1,6 @@
 mod draft;
 mod library;
+mod mcp;
 mod media;
 mod project;
 mod server;
@@ -39,6 +40,8 @@ enum Action {
         #[arg(long, default_value_t = 7356)]
         port: u16,
     },
+    /// 启动 stdio MCP 服务供各家 Agent 调用
+    Mcp,
     /// 列出项目和当前版本
     List,
     /// 新建项目，剧情可由文件或标准输入读取
@@ -109,6 +112,7 @@ async fn main() -> anyhow::Result<()> {
     let store = Store::new(args.data_dir)?;
     match args.command.unwrap_or(Action::Serve { port: 7356 }) {
         Action::Serve { port } => server::serve(store, port).await,
+        Action::Mcp => mcp::serve_stdio(&store),
         Action::List => print_json(&store.list()?),
         Action::Create { title, story } => print_json(&store.create(title, read_text(&story)?)?),
         Action::Show { id, shot } => {

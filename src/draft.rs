@@ -8,8 +8,8 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::project::Draft;
 
-const SCHEMA: &str = include_str!("draft/schema.json");
-const PROMPT: &str = include_str!("draft/prompt.txt");
+pub(crate) const SCHEMA: &str = include_str!("draft/schema.json");
+pub(crate) const PROMPT: &str = include_str!("draft/prompt.txt");
 const TIMEOUT: Duration = Duration::from_secs(150);
 const MAX_STORY_CHARACTERS: usize = 12_000;
 

@@ -1670,6 +1670,13 @@ impl Project {
             .max_by_key(|t| t.version)
     }
 
+    pub fn shot_ready_to_generate(&self, shot: &Shot) -> bool {
+        match shot.handoff_from_shot_id.as_deref() {
+            Some(upstream_id) => self.shot_approved_take(upstream_id).is_some(),
+            None => true,
+        }
+    }
+
     fn shot_mut(&mut self, id: &str) -> Result<&mut Shot> {
         self.draft
             .shots
