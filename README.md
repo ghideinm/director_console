@@ -1,44 +1,38 @@
-# 导演控制台（director-console）
+# 导演控制台
 
-面向 AI 视频短片制作的本地导演台：**MCP 作为唯一写入入口**（管理剧本、分镜、批次接力、全轨道素材、角色卡库与交剪导出），**本地网页作为轻量只读查看器 + 实时批次审片台**（逐帧查看、画面框选批注、通过/返工、选用版本，并自动同步 Agent 写入的最新修订）。
+本地管理 AI 短片的剧情、人物、场景、分镜、生成批次和审片。修改都由 Agent 通过 MCP 完成；网页用来查看全片、逐版审查视频，并在 Agent 改动后自动刷新。
 
-## 核心设计（v2）
+## 核心概念
 
-- **批次即生成与审查单位（`Batch`）**：一个批次可包含任意顺序、可不连续的多个分镜片段（`segments`）；原片版本、批注、通过与选用统一挂在批次上，交剪导出时各镜自动按片段区间切片。
-- **批次间首尾帧接力（`after`）**：上游批次审核通过后，调用 `extract_batch_head` 精确抽取其尾帧作为下游批次首帧（`head_asset_id`）。
-- **一切皆轨道（`Track`）**：剧情（`story`）、场次（`scenes`）、出场角色（`cast`）、参考图（`reference`）与自定义自由轨道（`free`）统一归入轨道模型；开启 `show_in_shot_detail` 的轨道会在镜头详情中自动聚合展示。
-- **自动迁移（v1 → v2）**：读取旧版 SQLite 项目时自动内存升级到 v2，下次写入时落盘，不破坏原数据。
+- **批次（Batch）是生成和审查的单位。** 一次生成覆盖的多个镜头放进同一个批次，批内按生成顺序排列，在成片里可以不相邻。视频版本、批注、通过和选用都挂在批次上；每个镜头按自己的帧区间 `[from_frame, to_frame)` 从原片取用。
+- **接力发生在批次之间。** 批次的 `after` 指向上游批次；上游有通过的版本后，`extract_batch_head` 取出它最后一帧作为本批次首帧。
+- **一切皆轨道（Track）。** 剧情、场次、出场角色、参考图、音效、站位等都是轨道上的条目，内置用途由 `role` 区分（`story`、`scenes`、`cast`、`reference`，其余为 `free`）。`show_in_shot_detail` 的轨道会出现在镜头详情里。
+- **整体校验、原子提交。** 每次提交是一组修改，作为一个修订保存；保存前检查全部引用，失败时项目保持原样。旧版项目在读取时自动升级，下一次写入时落盘。
 
-## 环境要求
+## 启动
 
-- Rust 1.89+（`cargo`）
-- Node.js 20+（编译前端 TypeScript 与运行浏览器 E2E）
-- `ffmpeg` 与 `ffprobe`（用于逐帧时间索引、批次尾帧抽取、缩略图缓存）
-
-## 构建与启动
+需要 Rust 1.89+、Node.js 22+ 和 FFmpeg（`ffmpeg`、`ffprobe`）。
 
 ```sh
-# 1. 编译前端
-npm install
-./node_modules/.bin/tsc -p web/tsconfig.json
-
-# 2. 构建并安装二进制
-cargo install --path .
-
-# 3. 启动本地只读查看与审片网页（默认端口 7356）
-director-console serve --port 7356
-
-# 4. 启动 stdio MCP 服务（供 Antigravity / Claude Code / Codex 等 Agent 接入）
-director-console mcp
+npm ci
+npm run build:web
+cargo install --path .      # 安装 director-console 到 ~/.cargo/bin
+director-console serve      # 打开 http://127.0.0.1:7356
 ```
 
-详见跨 Agent 接入指南：[`docs/agent-integration.md`](docs/agent-integration.md) 与 Skill 说明：[`skills/director-console/SKILL.md`](skills/director-console/SKILL.md)。
+项目默认保存在仓库的 `projects/`，可用 `--data-dir` 指定其他目录。Agent 接入方式见 [跨 Agent 接入指南](docs/agent-integration.md)，工作流程见 [Skill](skills/director-console/SKILL.md)。
 
-## 验证与测试
+## 网页
+
+- **总览**：时间轴显示时间刻度、剧情与场次、分镜（含批次标记和转场）以及所有轨道。点镜头查看详情（所属批次与片段、视频、参考图、出场角色和资料卡片），点轨道条目、轨道名、批次或「角色」打开右侧详情。支持缩放、点刻度定位和方向键逐帧移动。
+- **视频审查**：按镜序浏览，侧栏用色条标出各批次。打开批次后播放整条原片，镜头条可跳到各镜片段；点击画面后用 `←` `→` 逐帧移动，可框选画面写意见，标记通过或返工，并选用通过的版本。
+- 正在写意见时若 Agent 更新了项目，网页不会刷新掉输入，而是提示「载入最新」。
+
+## 检查
 
 ```sh
-./node_modules/.bin/tsc -p web/tsconfig.json
-cargo test
-cargo clippy --all-targets -- -D warnings
-CHROME_PATH=/usr/bin/google-chrome-stable node tests/e2e.mjs
+npm run check      # rustfmt、Clippy、Rust 测试（同时生成 web/generated 下的 TS 类型）和前端构建
+npm run test:e2e   # 用临时目录、MCP 和无头 Chrome 跑端到端验收，结束后清理
 ```
+
+`test:e2e` 需要 Chrome 或 Chromium（可用 `CHROME_BIN` 指定）、`ffmpeg` 和 `unzip`。`pre-commit` 执行格式、Clippy 和前端类型检查，`commit-msg` 执行 Conventional Commits 检查。能力与验收对应见 [需求对应表](REQUIREMENTS.md)。
