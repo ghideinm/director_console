@@ -577,6 +577,170 @@ fn legacy_documents_upgrade_to_batches_and_tracks() {
     );
 }
 
+#[test]
+fn toggle_shot_batch_moves_and_toggles_cleanly() {
+    let dir = TestDirectory::default();
+    let store = dir.store();
+    let p = project(&store);
+
+    // Create two batches: B1=[S01], B2=[S02] (after B1), S03 is loose.
+    let p = apply(
+        &store,
+        &p,
+        vec![
+            json!({ "type": "upsert", "collection": "batches", "item": { "id": "B1", "segments": [{ "shot_id": "S01" }] } }),
+            json!({ "type": "upsert", "collection": "batches", "item": { "id": "B2", "after": "B1", "segments": [{ "shot_id": "S02" }] } }),
+        ],
+    )
+    .unwrap();
+
+    // 1. Add loose shot S03 into B1 -> B1=[S01, S03]
+    let p = apply(
+        &store,
+        &p,
+        vec![json!({ "type": "toggle_shot_batch", "batch_id": "B1", "shot_id": "S03" })],
+    )
+    .unwrap();
+    let b1 = p.batch("B1").unwrap();
+    assert_eq!(
+        b1.segments
+            .iter()
+            .map(|s| s.shot_id.as_str())
+            .collect::<Vec<_>>(),
+        ["S01", "S03"]
+    );
+
+    // 2. Move S02 from B2 into B1 -> inserted in timeline order [S01, S02, S03], empty take-less B2 auto-removed
+    let p = apply(
+        &store,
+        &p,
+        vec![json!({ "type": "toggle_shot_batch", "batch_id": "B1", "shot_id": "S02" })],
+    )
+    .unwrap();
+    assert!(p.batch("B2").is_none());
+    let b1 = p.batch("B1").unwrap();
+    assert_eq!(
+        b1.segments
+            .iter()
+            .map(|s| s.shot_id.as_str())
+            .collect::<Vec<_>>(),
+        ["S01", "S02", "S03"]
+    );
+
+    // 3. Toggle S02 back out of B1 -> becomes loose again, B1=[S01, S03]
+    let p = apply(
+        &store,
+        &p,
+        vec![json!({ "type": "toggle_shot_batch", "batch_id": "B1", "shot_id": "S02" })],
+    )
+    .unwrap();
+    assert!(p.batch_of("S02").is_none());
+    assert_eq!(
+        p.batch("B1")
+            .unwrap()
+            .segments
+            .iter()
+            .map(|s| s.shot_id.as_str())
+            .collect::<Vec<_>>(),
+        ["S01", "S03"]
+    );
+
+    // 4. Remove S03 -> B1=[S01]; trying to toggle out the last remaining shot S01 fails cleanly
+    let p = apply(
+        &store,
+        &p,
+        vec![json!({ "type": "toggle_shot_batch", "batch_id": "B1", "shot_id": "S03" })],
+    )
+    .unwrap();
+    let err = apply(
+        &store,
+        &p,
+        vec![json!({ "type": "toggle_shot_batch", "batch_id": "B1", "shot_id": "S01" })],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("至少需要保留一个镜头"));
+}
+
+#[test]
+fn set_batch_segments_updates_and_resets_cut_points() {
+    let dir = TestDirectory::default();
+    let store = dir.store();
+    let p = project(&store);
+    let p = apply(
+        &store,
+        &p,
+        vec![json!({
+            "type": "upsert",
+            "collection": "batches",
+            "item": {
+                "id": "B1",
+                "segments": [
+                    { "shot_id": "S01", "note": "first" },
+                    { "shot_id": "S02", "note": "second" }
+                ]
+            }
+        })],
+    )
+    .unwrap();
+
+    // Update explicit cut ranges while preserving segment notes
+    let p = apply(
+        &store,
+        &p,
+        vec![json!({
+            "type": "set_batch_segments",
+            "batch_id": "B1",
+            "ranges": [
+                { "shot_id": "S01", "from_frame": 0, "to_frame": 36 },
+                { "shot_id": "S02", "from_frame": 36, "to_frame": 90 }
+            ]
+        })],
+    )
+    .unwrap();
+    let b1 = p.batch("B1").unwrap();
+    assert_eq!(b1.segments[0].from_frame, Some(0));
+    assert_eq!(b1.segments[0].to_frame, Some(36));
+    assert_eq!(b1.segments[0].note, "first");
+    assert_eq!(b1.segments[1].from_frame, Some(36));
+    assert_eq!(b1.segments[1].to_frame, Some(90));
+    assert_eq!(b1.segments[1].note, "second");
+
+    // Overlapping ranges are rejected by validate()
+    assert!(
+        apply(
+            &store,
+            &p,
+            vec![json!({
+                "type": "set_batch_segments",
+                "batch_id": "B1",
+                "ranges": [
+                    { "shot_id": "S01", "from_frame": 0, "to_frame": 50 },
+                    { "shot_id": "S02", "from_frame": 40, "to_frame": 90 }
+                ]
+            })],
+        )
+        .is_err()
+    );
+
+    // Empty ranges resets all segments back to default planned durations
+    let p = apply(
+        &store,
+        &p,
+        vec![json!({
+            "type": "set_batch_segments",
+            "batch_id": "B1",
+            "ranges": []
+        })],
+    )
+    .unwrap();
+    let b1 = p.batch("B1").unwrap();
+    assert!(
+        b1.segments
+            .iter()
+            .all(|s| s.from_frame.is_none() && s.to_frame.is_none())
+    );
+}
+
 /// Upgrades copies of real project databases: `DIRECTOR_MIGRATION_SAMPLES=<data dir> cargo test -- --ignored`.
 #[test]
 #[ignore]

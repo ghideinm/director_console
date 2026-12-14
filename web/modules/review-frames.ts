@@ -125,9 +125,15 @@ export function bindReviewFrames(video: HTMLVideoElement, status: HTMLElement): 
     }
   }
 
+  void prepare();
   video.addEventListener('focus', () => { void prepare(); }, { signal });
-  video.addEventListener('keydown', (event) => {
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return;
+  document.addEventListener('keydown', (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return;
+    const activeTarget = event.target as HTMLElement | null;
+    if (activeTarget) {
+      if (activeTarget.closest('textarea, input, select, [contenteditable]')) return;
+      if (activeTarget.closest('[data-cut-seg]')) return;
+    }
     event.preventDefault();
     event.stopPropagation();
     if (!canVerify) {
@@ -135,10 +141,10 @@ export function bindReviewFrames(video: HTMLVideoElement, status: HTMLElement): 
       return;
     }
     video.pause();
-    const direction = event.key === 'ArrowLeft' ? -1 : 1;
-    if (times) step([direction]);
+    const delta = (event.key === 'ArrowLeft' ? -1 : 1) * (event.shiftKey ? 24 : 1);
+    if (times) step([delta]);
     else {
-      queued.push(direction);
+      queued.push(delta);
       void prepare();
     }
   }, { signal, capture: true });

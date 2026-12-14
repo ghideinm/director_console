@@ -28,7 +28,7 @@ function batchPanel(project: Project, batch: Batch): Html {
   return html`<p class="meta"><span class="shot-batch-pill batch-tone-${batchTone(batch.id)}">${batch.id}</span> ${batch.title !== batch.id && batch.title}</p>
     ${batch.note && html`<p class="description">${batch.note}</p>`}
     ${upstream && html`<div class="info-block"><div class="info-label">首尾帧接力</div><p class="description">接 ${upstream.id} 的尾帧 · ${batchReady(project, batch) ? '上游已通过，可以生成' : '等待上游通过审查'}</p></div>`}
-    ${head && html`<div class="info-block"><div class="info-label">首帧</div>${gallery(project, [head])}</div>`}
+    ${head && html`<div class="info-block"><div class="info-label">首帧</div>${gallery(project, [head], false, { batchId: batch.id })}</div>`}
     <section class="inspector-section"><h3>生成顺序</h3>${list(batch.segments.map((segment, index) => {
       const [from, to] = ranges[index]!;
       const explicit = segment.from_frame !== null;

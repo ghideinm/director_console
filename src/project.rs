@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub use change::{Attach, Change, Collection, DraftInput};
+pub use change::{Attach, Change, Collection, DraftInput, SegmentRangeInput};
 
 const DATABASE: &str = "project.sqlite3";
 const DEFAULT_FPS: u32 = 24;

@@ -17,7 +17,8 @@ use tower_http::services::{ServeDir, ServeFile};
 use crate::library::{self, LibraryCard};
 use crate::media;
 use crate::project::{
-    AssetKind, Change, Project, ProjectSummary, ReviewRegion, Store, StoreError, TakeStatus,
+    AssetKind, Change, Project, ProjectSummary, ReviewRegion, SegmentRangeInput, Store, StoreError,
+    TakeStatus,
 };
 
 struct ApiError(StatusCode, String);
@@ -193,6 +194,25 @@ enum Review {
         #[serde(default)]
         region: Option<ReviewRegion>,
     },
+    RemoveTake {
+        batch_id: String,
+        take_id: String,
+    },
+    RemoveReferenceImage {
+        asset_id: String,
+        #[serde(default)]
+        shot_id: Option<String>,
+        #[serde(default)]
+        batch_id: Option<String>,
+    },
+    ToggleShotBatch {
+        batch_id: String,
+        shot_id: String,
+    },
+    SetBatchSegments {
+        batch_id: String,
+        ranges: Vec<SegmentRangeInput>,
+    },
 }
 
 impl From<Review> for Change {
@@ -221,6 +241,22 @@ impl From<Review> for Change {
                 text,
                 region,
             },
+            Review::RemoveTake { batch_id, take_id } => Self::RemoveTake { batch_id, take_id },
+            Review::RemoveReferenceImage {
+                asset_id,
+                shot_id,
+                batch_id,
+            } => Self::RemoveReferenceImage {
+                asset_id,
+                shot_id,
+                batch_id,
+            },
+            Review::ToggleShotBatch { batch_id, shot_id } => {
+                Self::ToggleShotBatch { batch_id, shot_id }
+            }
+            Review::SetBatchSegments { batch_id, ranges } => {
+                Self::SetBatchSegments { batch_id, ranges }
+            }
         }
     }
 }

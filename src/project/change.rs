@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{
     Asset, AssetKind, Batch, Character, Comment, Draft, Location, Project, ReviewRegion, Scene,
-    Shot, Take, TakeStatus, Track, TrackEntry, TrackRole, invalid,
+    Segment, Shot, Take, TakeStatus, Track, TrackEntry, TrackRole, invalid,
 };
 
 type Result<T> = std::result::Result<T, super::StoreError>;
@@ -84,6 +84,26 @@ pub enum Change {
         batch_id: String,
         take_id: String,
     },
+    /// Remove a reference image from reference track entries (and clear/promote batch head_asset_id).
+    RemoveReferenceImage {
+        asset_id: String,
+        #[serde(default)]
+        shot_id: Option<String>,
+        #[serde(default)]
+        batch_id: Option<String>,
+    },
+    /// Toggle a shot's membership in `batch_id`: remove if already in it, otherwise move into it
+    /// in timeline order (cleaning up an emptied old batch that has no takes).
+    ToggleShotBatch {
+        batch_id: String,
+        shot_id: String,
+    },
+    /// Set explicit `[from_frame, to_frame)` cut ranges for segments of `batch_id`, or clear all
+    /// explicit ranges to revert to planned shot durations when `ranges` is empty.
+    SetBatchSegments {
+        batch_id: String,
+        ranges: Vec<SegmentRangeInput>,
+    },
     /// Registers an imported file. Only produced by the import path.
     #[serde(skip_deserializing)]
     #[schemars(skip)]
@@ -91,6 +111,15 @@ pub enum Change {
         asset: Asset,
         attach: Option<Attach>,
     },
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct SegmentRangeInput {
+    pub shot_id: String,
+    #[serde(default)]
+    pub from_frame: Option<u32>,
+    #[serde(default)]
+    pub to_frame: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -296,6 +325,85 @@ impl Project {
                     batch.selected_take_id = None;
                 }
             }
+            Change::RemoveReferenceImage {
+                asset_id,
+                shot_id,
+                batch_id,
+            } => {
+                let mut removed = false;
+                let target_pos = shot_id
+                    .as_deref()
+                    .and_then(|sid| self.shot_positions().get(sid).copied());
+                let positions: std::collections::HashMap<String, usize> = self
+                    .draft
+                    .shots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (s.id.clone(), i))
+                    .collect();
+                for track in &mut self.tracks {
+                    if track.role != TrackRole::Reference {
+                        continue;
+                    }
+                    for entry in &mut track.entries {
+                        if let Some(pos) = target_pos {
+                            let start = positions.get(&entry.shot_id).copied();
+                            let end = entry
+                                .end_shot_id
+                                .as_deref()
+                                .and_then(|id| positions.get(id).copied())
+                                .or(start);
+                            let covers = start
+                                .zip(end)
+                                .is_some_and(|(a, b)| a.min(b) <= pos && pos <= a.max(b));
+                            if !covers {
+                                continue;
+                            }
+                        }
+                        let before = entry.image_asset_ids.len();
+                        entry.image_asset_ids.retain(|id| id != &asset_id);
+                        if entry.image_asset_ids.len() < before {
+                            removed = true;
+                        }
+                    }
+                }
+                let batch_indices: Vec<usize> = self
+                    .batches
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, batch)| {
+                        batch.head_asset_id.as_deref() == Some(asset_id.as_str())
+                            && batch_id
+                                .as_deref()
+                                .is_none_or(|bid| bid == batch.id.as_str())
+                            && shot_id.as_deref().is_none_or(|sid| {
+                                batch.segments.iter().any(|seg| seg.shot_id == sid)
+                            })
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                for idx in batch_indices {
+                    let first_shot = self.batches[idx]
+                        .segments
+                        .first()
+                        .map(|seg| seg.shot_id.clone());
+                    let next_head = first_shot
+                        .as_deref()
+                        .and_then(|sid| self.shot_references(sid).first().copied())
+                        .map(str::to_owned);
+                    self.batches[idx].head_asset_id = next_head;
+                    removed = true;
+                }
+                if !removed {
+                    return Err(invalid("参考图不存在或已被移除"));
+                }
+            }
+            Change::ToggleShotBatch { batch_id, shot_id } => {
+                self.toggle_shot_batch(&batch_id, &shot_id)?;
+            }
+            Change::SetBatchSegments { batch_id, ranges } => {
+                self.set_batch_segments(&batch_id, ranges)?;
+            }
             Change::AddAsset { asset, attach } => {
                 let (id, kind) = (asset.id.clone(), asset.kind);
                 self.assets.push(asset);
@@ -456,6 +564,140 @@ impl Project {
     fn batch_mut(&mut self, id: &str) -> Result<&mut Batch> {
         let index = position(&self.batches, id, "批次")?;
         Ok(&mut self.batches[index])
+    }
+
+    fn toggle_shot_batch(&mut self, batch_id: &str, shot_id: &str) -> Result<()> {
+        let shot_pos = position(&self.draft.shots, shot_id, "镜头")?;
+        let target_idx = position(&self.batches, batch_id, "批次")?;
+
+        if let Some(seg_idx) = self.batches[target_idx]
+            .segments
+            .iter()
+            .position(|seg| seg.shot_id == shot_id)
+        {
+            if self.batches[target_idx].segments.len() <= 1 {
+                return Err(invalid(format!(
+                    "批次 {batch_id} 仅剩 {shot_id} 一个镜头，至少需要保留一个镜头"
+                )));
+            }
+            self.batches[target_idx].segments.remove(seg_idx);
+            return Ok(());
+        }
+
+        let mut moved_note = String::new();
+        let mut remove_empty_old: Option<(usize, String, Option<String>)> = None;
+        for (idx, batch) in self.batches.iter_mut().enumerate() {
+            if idx == target_idx {
+                continue;
+            }
+            if let Some(seg_idx) = batch.segments.iter().position(|seg| seg.shot_id == shot_id) {
+                if batch.segments.len() <= 1 && !batch.takes.is_empty() {
+                    return Err(invalid(format!(
+                        "原批次 {} 仅剩 {shot_id} 且已有视频版本，请先删除视频版本后再移出",
+                        batch.id
+                    )));
+                }
+                let removed = batch.segments.remove(seg_idx);
+                moved_note = removed.note;
+                if batch.segments.is_empty() {
+                    remove_empty_old = Some((idx, batch.id.clone(), batch.after.clone()));
+                }
+                break;
+            }
+        }
+
+        let mut target_idx = target_idx;
+        if let Some((old_idx, old_id, old_after)) = remove_empty_old {
+            self.batches.remove(old_idx);
+            if old_idx < target_idx {
+                target_idx -= 1;
+            }
+            for batch in &mut self.batches {
+                if batch.after.as_deref() == Some(old_id.as_str()) {
+                    batch.after = old_after
+                        .as_deref()
+                        .filter(|after| *after != batch.id.as_str())
+                        .map(str::to_owned);
+                }
+            }
+        }
+
+        let positions: std::collections::HashMap<&str, usize> = self
+            .draft
+            .shots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.id.as_str(), i))
+            .collect();
+        let insert_at = self.batches[target_idx]
+            .segments
+            .iter()
+            .position(|seg| {
+                positions
+                    .get(seg.shot_id.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX)
+                    > shot_pos
+            })
+            .unwrap_or(self.batches[target_idx].segments.len());
+
+        self.batches[target_idx].segments.insert(
+            insert_at,
+            Segment {
+                shot_id: shot_id.to_owned(),
+                from_frame: None,
+                to_frame: None,
+                note: moved_note,
+            },
+        );
+
+        let mut previous_end = 0u32;
+        for seg in &mut self.batches[target_idx].segments {
+            let planned = self
+                .draft
+                .shots
+                .iter()
+                .find(|s| s.id == seg.shot_id)
+                .map_or(1, |s| s.duration_frames);
+            if let (Some(from), Some(to)) = (seg.from_frame, seg.to_frame) {
+                if from < previous_end || from >= to {
+                    seg.from_frame = None;
+                    seg.to_frame = None;
+                    previous_end = previous_end.saturating_add(planned);
+                } else {
+                    previous_end = to;
+                }
+            } else {
+                previous_end = previous_end.saturating_add(planned);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_batch_segments(&mut self, batch_id: &str, ranges: Vec<SegmentRangeInput>) -> Result<()> {
+        let batch = self.batch_mut(batch_id)?;
+        if ranges.is_empty() {
+            for seg in &mut batch.segments {
+                seg.from_frame = None;
+                seg.to_frame = None;
+            }
+            return Ok(());
+        }
+        for range in ranges {
+            let Some(seg) = batch
+                .segments
+                .iter_mut()
+                .find(|s| s.shot_id == range.shot_id)
+            else {
+                return Err(invalid(format!(
+                    "批次 {batch_id} 中不存在镜头 {}",
+                    range.shot_id
+                )));
+            };
+            seg.from_frame = range.from_frame;
+            seg.to_frame = range.to_frame;
+        }
+        Ok(())
     }
 }
 

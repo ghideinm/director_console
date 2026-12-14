@@ -173,7 +173,7 @@ function shotRow(project: Project, timing: TimedShot[], total: number, selected:
     const step = batch ? batch.segments.findIndex((segment) => segment.shot_id === shot.id) + 1 : 0;
     const dimmed = highlight !== null && batch?.id !== highlight;
     const tone = batch && batchTone(batch.id);
-    const label = `${shot.id} · ${shot.title} · ${frameSeconds(shot.duration_frames, project.fps)} 秒${batch ? ` · 批次 ${batch.id} 第 ${step}/${batch.segments.length} 段` : ''}`;
+    const label = `${shot.id} · ${shot.title} · ${frameSeconds(shot.duration_frames, project.fps)} 秒${batch ? ` · 批次 ${batch.id} 第 ${step}/${batch.segments.length} 段` : ''} · Shift+左键并入/移出高亮批次`;
     return html`<button type="button" class="overview-segment overview-clip${batch ? ` has-batch batch-border-${tone}` : ''}${batch && highlight === batch.id ? ' is-batch-highlighted' : ''}${dimmed ? ' is-batch-dimmed' : ''}"
       style="${place(start, end, total)}" data-action="select-shot" data-id="${shot.id}" aria-current="${selected === shot.id}" aria-label="${label}" title="${label}">
       <span class="clip-top"><strong>${shot.id}</strong>${batch && html`<span class="shot-batch-pill batch-tone-${tone}">${batch.id} ${step}/${batch.segments.length}</span>`}</span>
@@ -250,20 +250,31 @@ export function overviewView(project: Project, shot: Shot | undefined, zoom: num
     </div></div>${shotDetail(project, current)}</main>`;
 }
 
+export interface GalleryRemoveContext {
+  shotId?: string;
+  batchId?: string;
+}
+
 /** A gallery of image thumbnails that open the full-size preview. */
-export function gallery(project: Project, images: Asset[], primary = false): Html {
+export function gallery(project: Project, images: Asset[], primary = false, removable?: GalleryRemoveContext): Html {
   if (!images.length) return html``;
   return html`<div class="reference-gallery" data-gallery>${images.map((asset, index) => html`<figure class="reference-card">
-    <button type="button" class="reference-thumb" data-action="preview" data-url="${mediaUrl(project, asset.id)}" data-name="${asset.name}" aria-label="预览 ${asset.name}">${thumb(project, asset, 320)}</button>
+    <button type="button" class="reference-thumb" data-action="preview" data-url="${mediaUrl(project, asset.id)}" data-name="${asset.name}"
+      ${removable && html`data-asset-id="${asset.id}"`} ${removable?.shotId && html`data-shot-id="${removable.shotId}"`} ${removable?.batchId && html`data-batch-id="${removable.batchId}"`}
+      aria-label="预览 ${asset.name}">${thumb(project, asset, 320)}</button>
+    ${removable && html`<button type="button" class="reference-delete" data-action="delete-reference" data-asset-id="${asset.id}" data-name="${asset.name}"
+      ${removable.shotId && html`data-shot-id="${removable.shotId}"`} ${removable.batchId && html`data-batch-id="${removable.batchId}"`}
+      title="删除参考图 ${asset.name}" aria-label="删除参考图 ${asset.name}">×</button>`}
     <figcaption><span class="reference-name" title="${asset.name}">${asset.name}</span>${primary && index === 0 && html`<span class="reference-primary">主图</span>`}</figcaption></figure>`)}</div>`;
 }
 
 export function entryCard(project: Project, track: Track, entry: TrackEntry): Html {
   const span = entry.end_shot_id ? `${entry.shot_id}–${entry.end_shot_id}` : entry.offset_frames !== null ? `${entry.shot_id} · 第 ${entry.offset_frames} 帧` : entry.shot_id;
   const notes = entry.notes.map((note) => (note.title.trim() ? `### ${note.title.trim()}\n${note.content}` : note.content)).join('\n\n');
+  const removable = track.role === 'reference' ? { shotId: entry.shot_id } : undefined;
   return html`<div class="hooked-card-item"><div class="hooked-card-head"><span class="hooked-card-title">${entry.label || span}</span><span class="meta">${track.title} · ${span}</span>
       <button type="button" class="button button-small button-quiet" ${openAttributes({ kind: 'entry', track: track.id, id: entry.id })}>查看</button></div>
-    ${gallery(project, assets(project, entry.image_asset_ids))}
+    ${gallery(project, assets(project, entry.image_asset_ids), track.role === 'reference', removable)}
     ${entry.character_ids.length > 0 && html`<div class="hooked-card-chars">${characterChips(project, entry.character_ids)}</div>`}
     ${markdown(notes)}
     ${assets(project, entry.audio_asset_ids).map((asset) => html`<audio controls preload="metadata" class="hooked-card-audio" src="${mediaUrl(project, asset.id)}" aria-label="${asset.name}"></audio>`)}
@@ -286,7 +297,7 @@ export function shotInfoSection(project: Project, shot: Shot): Html {
   return html`<section class="inspector-section">${info('场景', location?.name ?? '')}${info('画面动作', shot.action)}${info('机位与镜头运动', shot.camera)}
     ${shot.reference_requirements.length > 0 && info('所需画面', shot.reference_requirements.join('\n'))}
     ${shotCharacters(project, shot.id).length > 0 && html`<div class="info-block"><div class="info-label">出场角色</div><div class="hooked-card-chars">${characterChips(project, shotCharacters(project, shot.id).map((character) => character.id))}</div></div>`}
-    ${references.length > 0 && html`<div class="info-block"><div class="info-label">参考图</div>${gallery(project, references, true)}</div>`}
+    ${references.length > 0 && html`<div class="info-block"><div class="info-label">参考图（${references.length}）</div>${gallery(project, references, true, { shotId: shot.id })}</div>`}
     ${cards.length > 0 && html`<section class="hooked-cards-section" aria-label="本镜资料">${cards.map(({ track, entry }) => entryCard(project, track, entry))}</section>`}
   </section>`;
 }

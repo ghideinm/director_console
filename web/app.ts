@@ -6,7 +6,7 @@ import type { Target } from './modules/overview.js';
 import { detailPanel } from './modules/panel.js';
 import { openImagePreview } from './modules/references.js';
 import type { ReviewAction } from './modules/review.js';
-import { bindReview, commentAction, currentVideo, reviewView, seekFrame, seekVideo } from './modules/review.js';
+import { bindReview, commentAction, currentPinSummary, currentVideo, reviewView, seekFrame, seekVideo } from './modules/review.js';
 
 type View = 'overview' | 'review';
 
@@ -138,8 +138,15 @@ function render(): void {
     const nextSidebar = app.querySelector<HTMLElement>('.shot-sidebar');
     if (nextSidebar) nextSidebar.scrollTop = state.sidebarScroll;
     state.batchId = app.querySelector<HTMLElement>('.workspace')?.dataset.batch ?? null;
+    const activeBatch = batchById(project, state.batchId);
     const same = previous && currentVideo()?.dataset.takeId === previous.take;
-    releaseReview = bindReview(notify, same ? previous.time : undefined);
+    releaseReview = bindReview(
+      project,
+      activeBatch,
+      notify,
+      (batchId, ranges) => review({ type: 'set_batch_segments', batch_id: batchId, ranges }, '已保存分镜切点'),
+      same ? previous.time : undefined,
+    );
   }
 }
 
@@ -149,7 +156,7 @@ async function loadProject(id: string): Promise<void> {
 
 async function poll(): Promise<void> {
   const project = state.project;
-  if (!project || state.busy || document.hidden) return;
+  if (!project || state.busy || document.hidden || app.querySelector('[data-pin-panel][data-dragging="true"]')) return;
   try {
     const { revision } = await request<{ revision: number }>(`${projectUrl(project.id)}/revision`);
     if (revision === project.revision || state.project?.id !== project.id) return;
@@ -203,13 +210,34 @@ function selectFrame(frame: number, reveal = false): void {
   }
 }
 
-const actions: Record<string, (element: HTMLElement) => void> = {
+function toggleShotInBatch(shotId: string, targetBatchId: string | null): void {
+  const project = state.project;
+  if (!project || !shotId) return;
+  if (!targetBatchId) {
+    notify('请先左键选中一个目标批次，再按 Shift+左键调整分镜', true);
+    return;
+  }
+  const batch = batchById(project, targetBatchId);
+  if (!batch) return;
+  const inTarget = batch.segments.some((s) => s.shot_id === shotId);
+  const message = inTarget ? `已将 ${shotId} 移出 ${targetBatchId}` : `已将 ${shotId} 并入 ${targetBatchId}`;
+  review({ type: 'toggle_shot_batch', batch_id: targetBatchId, shot_id: shotId }, message);
+}
+
+const actions: Record<string, (element: HTMLElement, event: MouseEvent) => void> = {
   tab: (element) => {
     state.view = element.dataset.view as View;
     render();
   },
   reload: () => { if (state.project) void work('正在载入最新版', () => loadProject(state.project!.id)); },
-  'select-shot': (element) => selectShot(element.dataset.id ?? ''),
+  'select-shot': (element, event) => {
+    const sid = element.dataset.id ?? '';
+    if (event.shiftKey) {
+      toggleShotInBatch(sid, state.highlight);
+      return;
+    }
+    selectShot(sid);
+  },
   open: (element) => {
     const target = readTarget(element);
     if (!target) return;
@@ -226,9 +254,13 @@ const actions: Record<string, (element: HTMLElement) => void> = {
   'zoom-in': () => { state.zoom = zoomOverview(app, state.zoom, state.zoom + 1); },
   'zoom-out': () => { state.zoom = zoomOverview(app, state.zoom, state.zoom - 1); },
   'zoom-fit': () => { state.zoom = zoomOverview(app, state.zoom, 0); },
-  'review-shot': (element) => {
+  'review-shot': (element, event) => {
     const project = state.project!;
     const sid = element.dataset.id ?? '';
+    if (event.shiftKey) {
+      toggleShotInBatch(sid, state.batchId);
+      return;
+    }
     const batch = batchOf(project, sid);
     if (!batch) return;
     Object.assign(state, { view: 'review', batchId: batch.id, takeId: null, reviewShotId: sid });
@@ -237,8 +269,13 @@ const actions: Record<string, (element: HTMLElement) => void> = {
     const { from } = batchWindow(project, batch, sid);
     if (video) void seekFrame(video, from).catch(() => undefined);
   },
-  'review-loose-shot': (element) => {
-    Object.assign(state, { view: 'review', batchId: null, takeId: null, reviewShotId: element.dataset.id ?? null });
+  'review-loose-shot': (element, event) => {
+    const sid = element.dataset.id ?? '';
+    if (event.shiftKey) {
+      toggleShotInBatch(sid, state.batchId);
+      return;
+    }
+    Object.assign(state, { view: 'review', batchId: null, takeId: null, reviewShotId: sid || null });
     render();
   },
   'review-batch': (element) => {
@@ -257,6 +294,20 @@ const actions: Record<string, (element: HTMLElement) => void> = {
     const region = element.dataset.reviewRegion ? JSON.parse(element.dataset.reviewRegion) : undefined;
     seekVideo(Number(element.dataset.ms), region);
   },
+  'reset-batch-pins': () => {
+    const batch = batchById(state.project!, state.batchId);
+    if (batch) review({ type: 'set_batch_segments', batch_id: batch.id, ranges: [] }, '已恢复按分镜计划时长分配');
+  },
+  'insert-pin-note': () => {
+    const summary = currentPinSummary();
+    const textarea = app.querySelector<HTMLTextAreaElement>('form[data-form="comment"] textarea[name="text"]');
+    if (!summary || !textarea) return;
+    const prev = textarea.value.trim();
+    textarea.value = prev ? `${prev}\n${summary}` : `${summary}\n`;
+    textarea.focus();
+    textarea.selectionStart = textarea.selectionEnd = textarea.value.length;
+    notify('已将当前分镜切点写入意见框');
+  },
   'take-status': (element) => {
     const current = currentTake();
     const status = element.dataset.status as Take['status'];
@@ -266,11 +317,57 @@ const actions: Record<string, (element: HTMLElement) => void> = {
     const current = currentTake();
     if (current) review({ type: 'select_take', batch_id: current.batchId, take_id: current.take.id }, '已选用这一版');
   },
+  'delete-take': (element) => {
+    const batchId = element.dataset.batch;
+    const takeId = element.dataset.id;
+    const label = element.dataset.label ?? '';
+    if (!batchId || !takeId) return;
+    if (!window.confirm(`确定删除视频版本 ${label}？此操作不可撤销。`)) return;
+    if (state.takeId === takeId) state.takeId = null;
+    review({ type: 'remove_take', batch_id: batchId, take_id: takeId }, `已删除 ${label}`);
+  },
+  'delete-reference': (element) => {
+    const assetId = element.dataset.assetId;
+    const shotId = element.dataset.shotId;
+    const batchId = element.dataset.batchId;
+    const label = element.dataset.name ?? '';
+    if (!assetId) return;
+    review({ type: 'remove_reference_image', asset_id: assetId, shot_id: shotId, batch_id: batchId }, `已删除参考图 ${label}`);
+  },
   preview: (element) => {
     const items = [...(element.closest('[data-gallery]') ?? element.parentElement!).querySelectorAll<HTMLElement>('[data-action="preview"]')];
-    openImagePreview(items.map((item) => ({ name: item.dataset.name ?? '', url: item.dataset.url ?? '' })), items.indexOf(element));
+    const entries = items.map((item) => ({
+      name: item.dataset.name ?? '',
+      url: item.dataset.url ?? '',
+      assetId: item.dataset.assetId,
+      shotId: item.dataset.shotId,
+      batchId: item.dataset.batchId,
+    }));
+    openImagePreview(entries, items.indexOf(element), async (entry) => {
+      const project = state.project;
+      if (!project || !entry.assetId) return false;
+      let ok = false;
+      await work('正在删除参考图', async () => {
+        const updated = await request<Project>(`${projectUrl(project.id)}/review`, 'POST', {
+          type: 'remove_reference_image',
+          asset_id: entry.assetId,
+          shot_id: entry.shotId,
+          batch_id: entry.batchId,
+        });
+        setProject(updated);
+        notify(`已删除参考图 ${entry.name}`);
+        ok = true;
+      });
+      return ok;
+    });
   },
 };
+
+document.addEventListener('mousedown', (event) => {
+  if (event.shiftKey && (event.target as Element).closest('.shot-item, .overview-clip')) {
+    event.preventDefault();
+  }
+});
 
 document.addEventListener('click', (event) => {
   const button = (event.target as Element).closest<HTMLElement>('[data-action]');
@@ -278,7 +375,7 @@ document.addEventListener('click', (event) => {
   const action = actions[button.dataset.action ?? ''];
   if (!action) return;
   event.preventDefault();
-  action(button);
+  action(button, event);
 });
 
 document.addEventListener('change', (event) => {
