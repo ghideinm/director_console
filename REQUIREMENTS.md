@@ -2,7 +2,7 @@
 
 | 能力 | 负责代码 | 验收 |
 | --- | --- | --- |
-| 项目文档 v2：批次、轨道、草稿与素材的数据模型，旧版自动升级 | [project.rs](src/project.rs)、[migrate.rs](src/project/migrate.rs) | [项目测试](src/project/tests.rs) 的旧文档升级；`DIRECTOR_MIGRATION_SAMPLES=<数据目录> cargo test -- --ignored` 用真实项目副本升级并校验 |
+| 项目文档 v2：批次、轨道、草稿与素材的数据模型及版本校验 | [project.rs](src/project.rs) | [项目测试](src/project/tests.rs) 覆盖草稿、批次、轨道、附件与版本校验 |
 | 一组修改原子提交，整体规整与校验，修订号防止覆盖 | [change.rs](src/project/change.rs)、[validate.rs](src/project/validate.rs) | 项目测试覆盖合并补丁、删除后的悬空引用、批次区间与接力循环、过期修订、批次成员切换与镜头裁切区间 |
 | Agent 通过 MCP 建项、写草稿、逐项修改、导入素材、管理角色卡库 | [mcp.rs](src/mcp.rs)、[library.rs](src/library.rs)、[草稿指南](src/draft-guide.md) | MCP 测试检查工具 schema 与草稿、补丁、冲突流程；[library.rs](src/library.rs) 单元测试覆盖角色卡 CRUD、导入关联与回写；[端到端测试](tests/e2e.mjs) 全程用 MCP 准备数据 |
 | 批次即生成与审查单位，帧精确的片段区间与批次间首尾帧接力 | [media.rs](src/media.rs) | 端到端测试导入两版原片、抽取上游第 119 帧作为下游首帧 |

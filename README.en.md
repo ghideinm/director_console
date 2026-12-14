@@ -15,7 +15,7 @@ A local workbench for AI short-film storyboards, characters, scenes, timeline tr
 - **Batches as the generation & review unit**: Group multi-shot generations into one batch (shots do not have to be contiguous in the final edit). Video takes, region comments, approvals, and selections live on the batch, while each shot slices its `[from_frame, to_frame)` source window—adjustable via draggable trim pushpins.
 - **Frame-chain handoffs**: Link downstream batches with `after`; once an upstream batch has an approved take, `extract_batch_head` extracts its exact final frame as the downstream head image.
 - **Unified timeline tracks**: Story beats, scenes, cast assignments, reference images, audio cues, and custom notes all live as track entries (`story`, `scenes`, `cast`, `reference`, or `free`).
-- **Atomic revisions & optimistic locking**: Every write applies a batch of changes, normalizes and validates all references, and bumps `revision` inside one SQLite transaction. Legacy v1 documents auto-upgrade to v2 on read.
+- **Atomic revisions & optimistic locking**: Every write applies a batch of changes, normalizes and validates all references, and bumps `revision` inside one SQLite transaction.
 - **Single self-contained binary**: Bundles SQLite (`rusqlite/bundled`) and embeds the compiled frontend at build time—no runtime dependency on the source checkout.
 
 ---
@@ -82,7 +82,7 @@ director_console/
 │   ├── mcp.rs                    # stdio JSON-RPC MCP server (19 tools + JSON schemas)
 │   ├── media.rs                  # FFmpeg/FFprobe probing, frame index, thumbnails, handoffs & ZIP export
 │   ├── library.rs                # Cross-project shared character card library
-│   └── project/                  # v2 document model, atomic changes, validation, v1->v2 migration & tests
+│   └── project/                  # v2 document model, atomic changes, validation & tests
 ├── web/                          # Zero-bundler ES2022 TypeScript UI + ts-rs generated bindings
 ├── tests/                        # Self-contained headless Chrome + MCP end-to-end suite
 ├── scripts/check-ssot.mjs        # Manifest name/version, MCP config & CHANGELOG parity checker

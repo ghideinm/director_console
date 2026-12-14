@@ -9,7 +9,7 @@ For **using** the MCP server as a film-production tool, read `skills/director_co
   - `src/main.rs`: CLI (`serve` / `mcp`) and runtime `--data-dir` resolution (`--data-dir` > `DIRECTOR_DATA_DIR` > `./projects` > OS user data dir). Never embed `CARGO_MANIFEST_DIR` into runtime paths.
   - `src/server.rs`: Local loopback-only Axum server. Serves embedded web assets from `build.rs` (or disk via `--web-dir`). Keep the `Review` enum separate from `Change` to preserve the read-only + review-only boundary of the web UI.
   - `src/mcp.rs`: Stdio JSON-RPC MCP server — sole write interface for full project editing.
-  - `src/project/` (`project.rs`, `change.rs`, `validate.rs`, `migrate.rs`, `tests.rs`): v2 document model, atomic changes, whole-document validation, and v1->v2 migration.
+  - `src/project/` (`change.rs`, `validate.rs`, `tests.rs`) + `src/project.rs`: v2 document model, atomic changes, and whole-document validation.
   - `src/media.rs`: FFmpeg/FFprobe probing, frame-exact timestamps, thumbnails, head-frame extraction, and edit-package ZIP export.
   - `src/library.rs`: Shared cross-project character card library.
 - **Frontend (Zero-bundler ES2022 TypeScript)**:

@@ -5,7 +5,6 @@
 //! commits it with the next revision in one transaction.
 
 mod change;
-mod migrate;
 mod validate;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -862,9 +861,14 @@ fn read_project(connection: &Connection) -> Result<Project> {
         [],
         |row| row.get(0),
     )?;
-    let mut value: serde_json::Value = serde_json::from_str(&document)?;
-    migrate::upgrade(&mut value).context("无法升级旧版项目数据")?;
-    Ok(serde_json::from_value(value)?)
+    let project: Project = serde_json::from_str(&document)?;
+    if project.schema_version != SCHEMA_VERSION {
+        return Err(invalid(format!(
+            "不支持的项目文档版本 {}（当前版本 {SCHEMA_VERSION}）",
+            project.schema_version
+        )));
+    }
+    Ok(project)
 }
 
 fn load_from_dir(dir: &Path) -> Result<Project> {

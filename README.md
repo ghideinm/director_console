@@ -15,7 +15,7 @@
 - **批次（Batch）为生成与审查单位**：一次生成覆盖多个镜头，批内按生成顺序排列（成片中可不相邻）；视频版本、框选批注、通过/返工与选用均挂在批次上，单镜按 `[from_frame, to_frame)` 精确取用，支持在审片页拖动推针微调区间。
 - **首尾帧接力**：批次通过 `after` 指向上游批次；上游通过审查后，`extract_batch_head` 自动抽取最后一帧作为下游首帧。
 - **一切皆轨道（Track）**：剧情、场次、出场角色、参考图、音效与自定义资料统一为轨道条目（内置角色 `story`、`scenes`、`cast`、`reference`，其余为 `free`）。
-- **原子提交与并发锁**：每次提交是一组变更，统一规整、全量校验并推进 `revision`；旧版（v1）SQLite 文档读取时自动升级为 v2。
+- **原子提交与并发锁**：每次提交是一组变更，统一规整、全量校验并推进 `revision`。
 - **单二进制独立运行**：内置 SQLite（`rusqlite/bundled`）并直接内嵌构建后的前端资源，安装后无需依赖源码目录。
 
 ---
@@ -82,7 +82,7 @@ director_console/
 │   ├── mcp.rs                    # stdio JSON-RPC MCP 服务（19 个工具 + schema）
 │   ├── media.rs                  # FFmpeg/FFprobe 探测、逐帧时间、缩略图、接力与交剪包
 │   ├── library.rs                # 跨项目共享角色卡库
-│   └── project/                  # v2 文档模型、原子变更、全量校验、v1->v2 迁移与单测
+│   └── project/                  # v2 文档模型、原子变更、全量校验与单测
 ├── web/                          # 零打包原生 ES2022 TypeScript 前端 + ts-rs 生成类型
 ├── tests/                        # 自包含无头 Chrome + MCP 端到端验收测试
 ├── scripts/check-ssot.mjs        # 跨清单名称/版本/MCP 配置/CHANGELOG 一致性校验

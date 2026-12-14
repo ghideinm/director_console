@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Local storyboard v2 data model with batches, unified timeline tracks, atomic revisioned changes, whole-document validation, and automatic v1-to-v2 SQLite migration.
+- Local storyboard v2 data model with batches, unified timeline tracks, atomic revisioned changes, and whole-document validation.
 - Native `stdio` MCP server (`director_console mcp`) exposing 19 schema-generated tools for projects, drafts, atomic edits, media imports, frame-chain handoffs, edit-package ZIP exports, and a shared character card library.
 - Embedded zero-bundler ES2022 TypeScript web console (`director_console serve`) with overview timeline, multi-lane batch review sidebar, frame-exact stepping, draggable shot-trim pushpins, frame-region comments, batch toggling, reference/take cleanup, and draft-safe live refresh.
 - Self-contained single-binary packaging via `build.rs` web asset embedding (with `--web-dir` dev override), runtime `--data-dir` resolution, and bundled SQLite (`rusqlite/bundled`).
