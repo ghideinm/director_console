@@ -1,8 +1,8 @@
 /** Dual-sided IN/OUT shot-trim pushpins and draggable playhead beneath the review video player. */
 
-import { Html, html, timecode } from './html.js';
-import { segmentRanges } from './model.js';
+import { type Html, html, timecode } from './html.js';
 import type { Batch, Project } from './model.js';
+import { segmentRanges } from './model.js';
 import { frameAt, frameSeconds } from './review-frames.js';
 
 export interface SegmentRangePayload {
@@ -15,7 +15,9 @@ export type FrameRange = [number, number];
 type PinSide = 'start' | 'end';
 
 function plannedDurations(project: Project, batch: Batch): number[] {
-  return batch.segments.map((seg) => Math.max(1, project.draft.shots.find((s) => s.id === seg.shot_id)?.duration_frames ?? 1));
+  return batch.segments.map((seg) =>
+    Math.max(1, project.draft.shots.find((s) => s.id === seg.shot_id)?.duration_frames ?? 1),
+  );
 }
 
 export function hasCustomSegments(batch: Batch): boolean {
@@ -56,9 +58,7 @@ export function resolveSegmentFrameRanges(project: Project, batch: Batch, totalF
     acc += planned[i]!;
     const remainingAfter = n - 1 - i;
     const maxTo = total - remainingAfter;
-    const to = i === n - 1
-      ? total
-      : Math.max(prevEnd + 1, Math.min(maxTo, Math.round((acc / sumPlanned) * total)));
+    const to = i === n - 1 ? total : Math.max(prevEnd + 1, Math.min(maxTo, Math.round((acc / sumPlanned) * total)));
     out.push([prevEnd, to]);
     prevEnd = to;
   }
@@ -69,7 +69,7 @@ function frameMs(frame: number, fps: number, times?: number[]): number {
   if (times && times.length > 0) {
     if (frame <= 0) return 0;
     if (frame < times.length) return Math.round(times[frame]! / 1000);
-    const step = times.length >= 2 ? (times[times.length - 1]! - times[times.length - 2]!) : (1_000_000 / fps);
+    const step = times.length >= 2 ? times[times.length - 1]! - times[times.length - 2]! : 1_000_000 / fps;
     return Math.round((times[times.length - 1]! + step * (frame - times.length + 1)) / 1000);
   }
   return Math.round((frame / Math.max(1, fps)) * 1000);
@@ -84,12 +84,7 @@ function fmtTcShort(ms: number): string {
   return full.slice(0, -1); // MM:SS.mm
 }
 
-export function formatRangesSummary(
-  batch: Batch,
-  ranges: FrameRange[],
-  fps: number,
-  times?: number[],
-): string {
+export function formatRangesSummary(batch: Batch, ranges: FrameRange[], fps: number, times?: number[]): string {
   let keptMs = 0;
   const parts = batch.segments.map((seg, i) => {
     const [from, to] = ranges[i]!;
@@ -110,9 +105,10 @@ function totalKeptMs(ranges: FrameRange[], fps: number, times?: number[]): numbe
 export function pinTimeline(project: Project, batch: Batch, durationMs: number): Html | '' {
   if (batch.segments.length < 1) return '';
   const plannedTotal = plannedDurations(project, batch).reduce((a, b) => a + b, 0);
-  const estTotal = durationMs > 0
-    ? Math.max(batch.segments.length, Math.round((durationMs / 1000) * project.fps))
-    : Math.max(batch.segments.length, plannedTotal);
+  const estTotal =
+    durationMs > 0
+      ? Math.max(batch.segments.length, Math.round((durationMs / 1000) * project.fps))
+      : Math.max(batch.segments.length, plannedTotal);
   const ranges = resolveSegmentFrameRanges(project, batch, estTotal);
   const custom = hasCustomSegments(batch);
   const keptMs = totalKeptMs(ranges, project.fps);
@@ -303,13 +299,15 @@ export function bindReviewPins(
   };
 
   const updatePlayhead = (): string | null => {
-    const ratio = video.duration > 0 && Number.isFinite(video.duration)
-      ? Math.max(0, Math.min(1, video.currentTime / video.duration))
-      : 0;
+    const ratio =
+      video.duration > 0 && Number.isFinite(video.duration)
+        ? Math.max(0, Math.min(1, video.currentTime / video.duration))
+        : 0;
     if (playhead) playhead.style.left = `${(ratio * 100).toFixed(4)}%`;
-    const curFrame = times && times.length > 0
-      ? frameAt(times, Math.round(video.currentTime * 1_000_000) + 2)
-      : Math.min(totalFrames - 1, Math.max(0, Math.round(ratio * totalFrames)));
+    const curFrame =
+      times && times.length > 0
+        ? frameAt(times, Math.round(video.currentTime * 1_000_000) + 2)
+        : Math.min(totalFrames - 1, Math.max(0, Math.round(ratio * totalFrames)));
     if (playheadTip) {
       const curMs = Math.max(0, Math.round(video.currentTime * 1000));
       playheadTip.textContent = `${fmtTcShort(curMs)} · #${curFrame}`;
@@ -337,11 +335,12 @@ export function bindReviewPins(
     updatePlayhead();
   };
 
-  const buildPayload = (): SegmentRangePayload[] => batch.segments.map((seg, i) => ({
-    shot_id: seg.shot_id,
-    from_frame: ranges[i]![0],
-    to_frame: ranges[i]![1],
-  }));
+  const buildPayload = (): SegmentRangePayload[] =>
+    batch.segments.map((seg, i) => ({
+      shot_id: seg.shot_id,
+      from_frame: ranges[i]![0],
+      to_frame: ranges[i]![1],
+    }));
 
   const commit = () => {
     onCommit(batch.id, buildPayload());
@@ -398,9 +397,10 @@ export function bindReviewPins(
     if (video.duration > 0 && Number.isFinite(video.duration)) {
       const playRatio = Math.max(0, Math.min(1, video.currentTime / video.duration));
       if (Math.abs(ratio - playRatio) * rect.width <= 8) {
-        const playFrame = times && times.length > 0
-          ? frameAt(times, Math.round(video.currentTime * 1_000_000) + 2)
-          : Math.round(playRatio * totalFrames);
+        const playFrame =
+          times && times.length > 0
+            ? frameAt(times, Math.round(video.currentTime * 1_000_000) + 2)
+            : Math.round(playRatio * totalFrames);
         desired = activeDrag.side === 'end' ? Math.min(totalFrames, playFrame + 1) : playFrame;
       }
     }

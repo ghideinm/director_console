@@ -10,13 +10,18 @@ import type { TakeStatus } from '../generated/TakeStatus';
 import type { Track } from '../generated/Track';
 import type { TrackEntry } from '../generated/TrackEntry';
 
-export type { Asset, Batch, Character, Project, Shot, Take, TakeStatus, Track, TrackEntry };
 export type { LibraryCard } from '../generated/LibraryCard';
 export type { ProjectSummary } from '../generated/ProjectSummary';
 export type { ReviewRegion } from '../generated/ReviewRegion';
 export type { TransitionKind } from '../generated/TransitionKind';
+export type { Asset, Batch, Character, Project, Shot, Take, TakeStatus, Track, TrackEntry };
 
-export interface TimedShot { shot: Shot; index: number; start: number; end: number }
+export interface TimedShot {
+  shot: Shot;
+  index: number;
+  start: number;
+  end: number;
+}
 
 export const statuses: Record<TakeStatus, string> = { pending: '待审', approved: '通过', changes_requested: '返工' };
 
@@ -62,7 +67,7 @@ export function timedShots(project: Project): TimedShot[] {
 export function entrySpan(positions: Map<string, number>, entry: TrackEntry): [number, number] | undefined {
   const start = positions.get(entry.shot_id);
   if (start === undefined) return undefined;
-  const end = entry.end_shot_id ? positions.get(entry.end_shot_id) ?? start : start;
+  const end = entry.end_shot_id ? (positions.get(entry.end_shot_id) ?? start) : start;
   return [Math.min(start, end), Math.max(start, end)];
 }
 
@@ -70,26 +75,32 @@ export function entriesCovering(project: Project, shotId: string): { track: Trac
   const positions = new Map(project.draft.shots.map((shot, index) => [shot.id, index]));
   const target = positions.get(shotId);
   if (target === undefined) return [];
-  return project.tracks.flatMap((track) => track.entries
-    .filter((entry) => {
-      const span = entrySpan(positions, entry);
-      return !!span && span[0] <= target && target <= span[1];
-    })
-    .map((entry) => ({ track, entry })));
+  return project.tracks.flatMap((track) =>
+    track.entries
+      .filter((entry) => {
+        const span = entrySpan(positions, entry);
+        return !!span && span[0] <= target && target <= span[1];
+      })
+      .map((entry) => ({ track, entry })),
+  );
 }
 
 export function shotCharacters(project: Project, shotId: string): Character[] {
-  const ids = new Set(entriesCovering(project, shotId)
-    .filter(({ track }) => track.role === 'cast')
-    .flatMap(({ entry }) => entry.character_ids));
+  const ids = new Set(
+    entriesCovering(project, shotId)
+      .filter(({ track }) => track.role === 'cast')
+      .flatMap(({ entry }) => entry.character_ids),
+  );
   return project.draft.characters.filter((character) => ids.has(character.id));
 }
 
 /** Reference images of a shot; the first is the primary reference. */
 export function shotReferences(project: Project, shotId: string): Asset[] {
-  const ids = new Set(entriesCovering(project, shotId)
-    .filter(({ track }) => track.role === 'reference')
-    .flatMap(({ entry }) => entry.image_asset_ids));
+  const ids = new Set(
+    entriesCovering(project, shotId)
+      .filter(({ track }) => track.role === 'reference')
+      .flatMap(({ entry }) => entry.image_asset_ids),
+  );
   return assets(project, [...ids]).filter((asset) => asset.kind === 'image');
 }
 
@@ -118,7 +129,10 @@ export function segmentRanges(project: Project, batch: Batch): [number, number][
 }
 
 export function latestTake(batch: Batch): Take | undefined {
-  return batch.takes.reduce<Take | undefined>((latest, take) => (!latest || take.version > latest.version ? take : latest), undefined);
+  return batch.takes.reduce<Take | undefined>(
+    (latest, take) => (!latest || take.version > latest.version ? take : latest),
+    undefined,
+  );
 }
 
 export function selectedTake(batch: Batch): Take | undefined {
@@ -168,20 +182,23 @@ export function computeBatchRails(project: Project): BatchRailLayout {
       .filter((i): i is number => i !== undefined)
       .sort((a, b) => a - b);
     if (!indices.length) return [];
-    return [{
-      batchId: batch.id,
-      tone: batchTone(batch.id),
-      start: indices[0]!,
-      end: indices[indices.length - 1]!,
-      members: new Set(indices),
-      lane: 0,
-    }];
+    return [
+      {
+        batchId: batch.id,
+        tone: batchTone(batch.id),
+        start: indices[0]!,
+        end: indices[indices.length - 1]!,
+        members: new Set(indices),
+        lane: 0,
+      },
+    ];
   });
 
-  spans.sort((a, b) =>
-    (a.start - b.start)
-    || ((b.end - b.start) - (a.end - a.start))
-    || a.batchId.localeCompare(b.batchId, undefined, { numeric: true, sensitivity: 'base' }),
+  spans.sort(
+    (a, b) =>
+      a.start - b.start ||
+      b.end - b.start - (a.end - a.start) ||
+      a.batchId.localeCompare(b.batchId, undefined, { numeric: true, sensitivity: 'base' }),
   );
 
   const laneEnds: number[] = [];

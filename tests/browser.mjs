@@ -22,10 +22,14 @@ export function launch(command, args, env) {
   const output = { stdout: '', stderr: '' };
   for (const name of Object.keys(output)) {
     child[name].setEncoding('utf8');
-    child[name].on('data', (chunk) => { output[name] = (output[name] + chunk).slice(-16_384); });
+    child[name].on('data', (chunk) => {
+      output[name] = (output[name] + chunk).slice(-16_384);
+    });
   }
   let spawnError;
-  child.once('error', (error) => { spawnError = error; });
+  child.once('error', (error) => {
+    spawnError = error;
+  });
   const closed = new Promise((resolve) => child.once('close', resolve));
 
   function signalGroup(signal) {
@@ -44,12 +48,16 @@ export function launch(command, args, env) {
   return {
     async ready(pattern, stream, signal) {
       try {
-        return await retry(() => {
-          if (spawnError) throw spawnError;
-          const matches = output[stream].match(pattern);
-          if (matches) return matches[1];
-          if (child.exitCode !== null || child.signalCode) throw new Error('进程提前退出');
-        }, `启动 ${command}`, signal);
+        return await retry(
+          () => {
+            if (spawnError) throw spawnError;
+            const matches = output[stream].match(pattern);
+            if (matches) return matches[1];
+            if (child.exitCode !== null || child.signalCode) throw new Error('进程提前退出');
+          },
+          `启动 ${command}`,
+          signal,
+        );
       } catch (error) {
         throw new Error(`${command} 启动失败\n${output.stdout}${output.stderr}`, { cause: error });
       }
@@ -58,7 +66,7 @@ export function launch(command, args, env) {
       signalGroup('SIGTERM');
       if (await waitForClose()) return;
       signalGroup('SIGKILL');
-      if (!await waitForClose()) {
+      if (!(await waitForClose())) {
         child.stdout.destroy();
         child.stderr.destroy();
         child.unref();
@@ -108,10 +116,14 @@ export class BrowserPage {
   }
 
   async connect() {
-    await retry(() => {
-      if (this.socket.readyState >= WebSocket.CLOSING) throw new Error('Chrome 调试连接失败');
-      return this.socket.readyState === WebSocket.OPEN;
-    }, '连接浏览器', this.signal);
+    await retry(
+      () => {
+        if (this.socket.readyState >= WebSocket.CLOSING) throw new Error('Chrome 调试连接失败');
+        return this.socket.readyState === WebSocket.OPEN;
+      },
+      '连接浏览器',
+      this.signal,
+    );
     await this.send('Runtime.enable');
     await this.send('Page.enable');
   }
@@ -150,18 +162,21 @@ export class BrowserPage {
   }
 
   async until(expression, description) {
-    return retry(async () => {
-      try {
-        return await this.evaluate(expression);
-      } catch (error) {
-        if (!/execution context|target navigated/i.test(error.message)) throw error;
-      }
-    }, description, this.signal);
+    return retry(
+      async () => {
+        try {
+          return await this.evaluate(expression);
+        } catch (error) {
+          if (!/execution context|target navigated/i.test(error.message)) throw error;
+        }
+      },
+      description,
+      this.signal,
+    );
   }
 
   async click(selector) {
     await this.until(`document.querySelector(${JSON.stringify(selector)})?.matches(':not(:disabled)')`, selector);
     await this.evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
   }
-
 }

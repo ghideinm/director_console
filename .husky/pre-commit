@@ -1,4 +1,23 @@
+#!/usr/bin/env sh
 set -e
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-./node_modules/.bin/tsc -p web/tsconfig.json --noEmit
+
+export PATH="$HOME/.local/share/pnpm/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+
+if command -v pnpm >/dev/null 2>&1; then
+  PNPM=pnpm
+elif [ -x "$HOME/.local/share/pnpm/bin/pnpm" ]; then
+  PNPM="$HOME/.local/share/pnpm/bin/pnpm"
+else
+  echo "[pre-commit] pnpm not found in PATH" >&2
+  exit 1
+fi
+
+echo "[pre-commit] Running Rust, Biome, TypeScript, and SSOT checks..."
+"$PNPM" run check:rust
+"$PNPM" run check:biome
+"$PNPM" run check:ts
+"$PNPM" run check:version
+
+echo "[pre-commit] Running Rust unit tests and verifying ts-rs bindings..."
+cargo test --workspace --locked
+git diff --exit-code -- web/generated

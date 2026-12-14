@@ -80,7 +80,9 @@ export function openImagePreview(images: PreviewImage[], selected: number, onDel
 dialog.querySelector('#reference-preview-close')!.addEventListener('click', () => dialog.close());
 previous.addEventListener('click', () => move(-1));
 next.addEventListener('click', () => move(1));
-removeButton.addEventListener('click', () => { void deleteCurrent(); });
+removeButton.addEventListener('click', () => {
+  void deleteCurrent();
+});
 dialog.addEventListener('keydown', (event) => {
   if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
     event.preventDefault();

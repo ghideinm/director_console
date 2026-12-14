@@ -1,0 +1,42 @@
+# Normalize line endings across Windows / Linux / macOS
+* text=auto eol=lf
+
+# Shell scripts and Git hooks MUST use LF
+*.sh text eol=lf
+.husky/* text eol=lf
+
+# Source, config, web, and documentation files
+*.rs text eol=lf
+*.ts text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+LICENSE text eol=lf
+
+# Binary assets, databases, and archives
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.ico binary
+*.mp4 binary
+*.webm binary
+*.wav binary
+*.mp3 binary
+*.m4a binary
+*.ogg binary
+*.zip binary
+*.sqlite3 binary
+*.exe binary
+*.dll binary
+*.so binary
+*.dylib binary

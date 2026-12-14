@@ -52,7 +52,9 @@ export function markdown(source: string): Html {
     if (inList) out.push('</ul>');
     inList = false;
   };
-  for (const line of escapeHtml(text).split(/\r?\n/).map((value) => value.trimEnd())) {
+  for (const line of escapeHtml(text)
+    .split(/\r?\n/)
+    .map((value) => value.trimEnd())) {
     const heading = /^(#{1,3})\s+(.+)$/.exec(line);
     const bullet = /^[-*]\s+(.+)$/.exec(line);
     const quote = /^&gt;\s?(.*)$/.exec(line);

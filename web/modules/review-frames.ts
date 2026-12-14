@@ -9,12 +9,14 @@ export function loadFrames(source: string): Promise<number[]> {
   if (table) frameTables.delete(source);
   else {
     table = fetch(`${source}/frames`, { cache: 'no-store' }).then(async (response) => {
-      const data = await response.json() as { error?: string; times_us?: number[] };
+      const data = (await response.json()) as { error?: string; times_us?: number[] };
       if (!response.ok || !data.times_us?.length) throw new Error(data.error ?? '无法读取视频帧');
       return data.times_us;
     });
     const request = table;
-    void request.catch(() => { if (frameTables.get(source) === request) frameTables.delete(source); });
+    void request.catch(() => {
+      if (frameTables.get(source) === request) frameTables.delete(source);
+    });
   }
   frameTables.set(source, table);
   if (frameTables.size > maxCachedAssets) frameTables.delete(frameTables.keys().next().value!);
@@ -34,7 +36,8 @@ export function frameAt(times: number[], mediaUs: number): number {
   let hi = times.length;
   while (lo < hi) {
     const middle = Math.floor((lo + hi) / 2);
-    if (times[middle] <= mediaUs) lo = middle + 1;
+    const value = times[middle];
+    if (value !== undefined && value <= mediaUs) lo = middle + 1;
     else hi = middle;
   }
   return Math.max(0, lo - 1);
@@ -69,7 +72,8 @@ export function bindReviewFrames(video: HTMLVideoElement, status: HTMLElement): 
   function confirm() {
     if (!times || displayedUs === undefined || video.seeking || !video.paused) return;
     const index = frameAt(times, displayedUs + 2);
-    if (index < first || index > last || Math.abs(times[index] - displayedUs) > 2) return;
+    const frameUs = times[index];
+    if (index < first || index > last || frameUs === undefined || Math.abs(frameUs - displayedUs) > 2) return;
     if (target && target.index !== index) return;
     window.clearTimeout(confirmation);
     target = undefined;
@@ -110,7 +114,8 @@ export function bindReviewFrames(video: HTMLVideoElement, status: HTMLElement): 
     try {
       const frames = await loadFrames(video.src);
       if (signal.aborted) return;
-      first = Math.max(rangeStart, frames[0] < 0 ? frameAt(frames, -1) + 1 : 0);
+      const firstUs = frames[0] ?? 0;
+      first = Math.max(rangeStart, firstUs < 0 ? frameAt(frames, -1) + 1 : 0);
       last = Number(video.dataset.rangeToFrame ?? frames.length) - 1;
       if (first > last || last >= frames.length) throw new Error('视频帧数与当前片段的范围不一致');
       times = frames;
@@ -126,44 +131,63 @@ export function bindReviewFrames(video: HTMLVideoElement, status: HTMLElement): 
   }
 
   void prepare();
-  video.addEventListener('focus', () => { void prepare(); }, { signal });
-  document.addEventListener('keydown', (event) => {
-    if (event.altKey || event.ctrlKey || event.metaKey || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return;
-    const activeTarget = event.target as HTMLElement | null;
-    if (activeTarget) {
-      if (activeTarget.closest('textarea, input, select, [contenteditable]')) return;
-      if (activeTarget.closest('[data-cut-seg]')) return;
-    }
-    event.preventDefault();
-    event.stopPropagation();
-    if (!canVerify) {
-      status.textContent = '当前浏览器无法确认逐帧画面。';
-      return;
-    }
-    video.pause();
-    const delta = (event.key === 'ArrowLeft' ? -1 : 1) * (event.shiftKey ? 24 : 1);
-    if (times) step([delta]);
-    else {
-      queued.push(delta);
+  video.addEventListener(
+    'focus',
+    () => {
       void prepare();
-    }
-  }, { signal, capture: true });
-  video.addEventListener('seeking', () => {
-    if (target && Math.abs(video.currentTime - target.seconds) > 0.000002) {
-      target = undefined;
-      window.clearTimeout(confirmation);
-      status.textContent = '← / → 逐帧';
-    }
-  }, { signal });
+    },
+    { signal },
+  );
+  document.addEventListener(
+    'keydown',
+    (event) => {
+      if (event.altKey || event.ctrlKey || event.metaKey || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight'))
+        return;
+      const activeTarget = event.target as HTMLElement | null;
+      if (activeTarget) {
+        if (activeTarget.closest('textarea, input, select, [contenteditable]')) return;
+        if (activeTarget.closest('[data-cut-seg]')) return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      if (!canVerify) {
+        status.textContent = '当前浏览器无法确认逐帧画面。';
+        return;
+      }
+      video.pause();
+      const delta = (event.key === 'ArrowLeft' ? -1 : 1) * (event.shiftKey ? 24 : 1);
+      if (times) step([delta]);
+      else {
+        queued.push(delta);
+        void prepare();
+      }
+    },
+    { signal, capture: true },
+  );
+  video.addEventListener(
+    'seeking',
+    () => {
+      if (target && Math.abs(video.currentTime - target.seconds) > 0.000002) {
+        target = undefined;
+        window.clearTimeout(confirmation);
+        status.textContent = '← / → 逐帧';
+      }
+    },
+    { signal },
+  );
   video.addEventListener('seeked', confirm, { signal });
   video.addEventListener('pause', confirm, { signal });
-  video.addEventListener('play', () => {
-    if (video.paused) return;
-    target = undefined;
-    queued = [];
-    window.clearTimeout(confirmation);
-    status.textContent = '← / → 逐帧';
-  }, { signal });
+  video.addEventListener(
+    'play',
+    () => {
+      if (video.paused) return;
+      target = undefined;
+      queued = [];
+      window.clearTimeout(confirmation);
+      status.textContent = '← / → 逐帧';
+    },
+    { signal },
+  );
   if (canVerify) frameCallback = video.requestVideoFrameCallback(observe);
   return () => {
     listeners.abort();

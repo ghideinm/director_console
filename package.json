@@ -3,14 +3,20 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "packageManager": "pnpm@11.25.0",
   "scripts": {
     "prepare": "husky",
     "build:web": "tsc -p web/tsconfig.json",
-    "check:rust": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings",
-    "check": "npm run check:rust && cargo test --workspace && git diff --exit-code -- web/generated && npm run build:web",
-    "test:e2e": "npm run build:web && cargo build && node tests/e2e.mjs"
+    "check:ts": "tsc -p web/tsconfig.json --noEmit",
+    "check:biome": "biome check --error-on-warnings web tests scripts commitlint.config.mjs",
+    "format:web": "biome check --write web tests scripts commitlint.config.mjs",
+    "check:version": "node scripts/check-ssot.mjs",
+    "check:rust": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features -- -D warnings",
+    "check": "pnpm run check:rust && pnpm run check:biome && pnpm run check:ts && pnpm run check:version && cargo test --workspace --locked && git diff --exit-code -- web/generated && pnpm run build:web",
+    "test:e2e": "pnpm run build:web && cargo build && node tests/e2e.mjs"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
     "@commitlint/cli": "^20.1.0",
     "@commitlint/config-conventional": "^20.0.0",
     "husky": "^9.1.7",

@@ -5,6 +5,9 @@
     "lib": ["DOM", "DOM.Iterable", "ES2022"],
     "types": [],
     "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noUncheckedIndexedAccess": true,
     "noEmitOnError": true,
     "rootDir": ".",
     "outDir": "dist"

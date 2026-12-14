@@ -11,7 +11,7 @@
       <h1>通过本地服务打开导演台</h1>
       <p>导演台从本地服务读取项目、参考图和视频。</p>
       <a class="button button-primary" href="http://127.0.0.1:7356/">打开导演台</a>
-      <p>若连接失败，请在项目目录运行 <code>cargo run</code>。</p>
+      <p>若连接失败，请运行 <code>director_console serve</code>（或在仓库目录运行 <code>cargo run</code>）。</p>
     </main>
     <header class="app-header">
       <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>导演台</span></div>
@@ -22,13 +22,13 @@
     <div id="app" aria-live="off"></div>
     <div id="notifications" class="notifications" aria-live="polite" aria-atomic="true"></div>
     <dialog id="reference-preview" class="reference-preview" aria-labelledby="reference-preview-name">
-      <div class="panel-heading"><h2 id="reference-preview-name"></h2><button type="button" id="reference-preview-close" class="button button-icon" aria-label="关闭参考图预览" autofocus>×</button></div>
+      <div class="panel-heading"><h2 id="reference-preview-name">参考图预览</h2><button type="button" id="reference-preview-close" class="button button-icon" aria-label="关闭参考图预览" autofocus>×</button></div>
       <div class="reference-preview-stage"><img id="reference-preview-image" alt=""><p id="reference-preview-error" class="description" hidden>参考图无法读取</p></div>
       <div class="reference-preview-controls">
         <button type="button" class="button button-small" data-action="reference-preview-prev">上一张</button>
         <output id="reference-preview-position" class="meta" aria-live="polite"></output>
         <button type="button" class="button button-small" data-action="reference-preview-next">下一张</button>
-        <a id="reference-preview-original" class="button button-small" target="_blank" rel="noopener">打开原图</a>
+        <a id="reference-preview-original" class="button button-small" href="/" target="_blank" rel="noopener">打开原图</a>
         <button type="button" id="reference-preview-delete" class="button button-small button-danger" hidden>删除此参考图</button>
       </div>
     </dialog>

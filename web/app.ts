@@ -1,12 +1,20 @@
 import { html } from './modules/html.js';
-import { batchById, batchOf, projectUrl, timedShots } from './modules/model.js';
 import type { LibraryCard, Project, ProjectSummary, Take } from './modules/model.js';
-import { batchWindow, frameAt, overviewView, readTarget, showPosition, zoomOverview } from './modules/overview.js';
+import { batchById, batchOf, projectUrl, timedShots } from './modules/model.js';
 import type { Target } from './modules/overview.js';
+import { batchWindow, frameAt, overviewView, readTarget, showPosition, zoomOverview } from './modules/overview.js';
 import { detailPanel } from './modules/panel.js';
 import { openImagePreview } from './modules/references.js';
 import type { ReviewAction } from './modules/review.js';
-import { bindReview, commentAction, currentPinSummary, currentVideo, reviewView, seekFrame, seekVideo } from './modules/review.js';
+import {
+  bindReview,
+  commentAction,
+  currentPinSummary,
+  currentVideo,
+  reviewView,
+  seekFrame,
+  seekVideo,
+} from './modules/review.js';
 
 type View = 'overview' | 'review';
 
@@ -40,7 +48,10 @@ let releaseReview: (() => void) | undefined;
 let notificationTimeout = 0;
 
 class HttpError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
     super(message);
   }
 }
@@ -52,15 +63,21 @@ async function request<T>(url: string, method = 'GET', body?: object): Promise<T
     headers: body ? { 'content-type': 'application/json' } : undefined,
     body: body ? JSON.stringify(body) : undefined,
   });
-  const data = await response.json().catch(() => ({})) as T & { error?: string };
+  const data = (await response.json().catch(() => ({}))) as T & { error?: string };
   if (!response.ok) throw new HttpError(data.error ?? `请求失败（${response.status}）`, response.status);
   return data;
 }
 
 function notify(message: string, error = false): void {
   window.clearTimeout(notificationTimeout);
-  notifications.innerHTML = html`<p class="notification${error ? ' notification-error' : ''}" role="${error ? 'alert' : 'status'}">${message}</p>`.value;
-  notificationTimeout = window.setTimeout(() => { notifications.innerHTML = ''; }, error ? 8000 : 3000);
+  notifications.innerHTML =
+    html`<p class="notification${error ? ' notification-error' : ''}" role="${error ? 'alert' : 'status'}">${message}</p>`.value;
+  notificationTimeout = window.setTimeout(
+    () => {
+      notifications.innerHTML = '';
+    },
+    error ? 8000 : 3000,
+  );
 }
 
 async function work(label: string, action: () => Promise<void>): Promise<void> {
@@ -79,7 +96,16 @@ async function work(label: string, action: () => Promise<void>): Promise<void> {
 
 function setProject(project: Project): void {
   if (state.project?.id !== project.id) {
-    Object.assign(state, { shotId: null, batchId: null, takeId: null, target: null, highlight: null, zoom: 0, frame: null, scroll: 0 });
+    Object.assign(state, {
+      shotId: null,
+      batchId: null,
+      takeId: null,
+      target: null,
+      highlight: null,
+      zoom: 0,
+      frame: null,
+      scroll: 0,
+    });
   }
   state.project = project;
   state.pending = null;
@@ -112,21 +138,28 @@ function render(): void {
   if (sidebarEl) state.sidebarScroll = sidebarEl.scrollTop;
 
   picker.innerHTML = state.projects.length
-    ? html`<select id="project-select" aria-label="切换项目">${state.projects.map((item) =>
-      html`<option value="${item.id}" ${item.id === project?.id && 'selected'}>${item.title}</option>`)}</select>`.value
+    ? html`<select id="project-select" aria-label="切换项目">${state.projects.map(
+        (item) => html`<option value="${item.id}" ${item.id === project?.id && 'selected'}>${item.title}</option>`,
+      )}</select>`.value
     : '';
   document.title = project ? `${project.title} · 导演台` : '导演台';
   if (!project) {
-    app.innerHTML = html`<main class="empty-state"><h1>还没有项目</h1><p>在 Agent 中通过 director_console 的 MCP 工具创建项目，这里会自动显示。</p></main>`.value;
+    app.innerHTML =
+      html`<main class="empty-state"><h1>还没有项目</h1><p>在 Agent 中通过 director_console 的 MCP 工具创建项目，这里会自动显示。</p></main>`.value;
     return;
   }
-  const tabs = html`<div class="project-bar"><nav class="tabs" aria-label="项目工作区">${(Object.keys(views) as View[]).map((view) =>
-    html`<button type="button" class="tab" data-action="tab" data-view="${view}" ${state.view === view && 'aria-current="page"'}>${views[view]}</button>`)}</nav>
+  const tabs = html`<div class="project-bar"><nav class="tabs" aria-label="项目工作区">${(
+    Object.keys(views) as View[]
+  ).map(
+    (view) =>
+      html`<button type="button" class="tab" data-action="tab" data-view="${view}" ${state.view === view && 'aria-current="page"'}>${views[view]}</button>`,
+  )}</nav>
     <div class="project-actions">${state.pending !== null && html`<span class="meta">项目已更新到修订 ${state.pending}</span><button type="button" class="button" data-action="reload">载入最新</button>`}
       <span class="meta">修订 ${project.revision}</span></div></div>`;
   if (state.view === 'overview') {
     const shot = project.draft.shots.find((item) => item.id === state.shotId);
-    app.innerHTML = html`${tabs}${overviewView(project, shot, state.zoom, state.highlight)}${state.target && detailPanel(project, state.target, state.cards)}`.value;
+    app.innerHTML =
+      html`${tabs}${overviewView(project, shot, state.zoom, state.highlight)}${state.target && detailPanel(project, state.target, state.cards)}`.value;
     const next = app.querySelector<HTMLElement>('.overview-viewport');
     if (next) next.scrollLeft = state.scroll;
     const start = timedShots(project).find((part) => part.shot.id === state.shotId)?.start ?? 0;
@@ -164,7 +197,12 @@ async function poll(): Promise<void> {
       if (state.pending !== revision) {
         state.pending = revision;
         const bar = app.querySelector('.project-actions');
-        if (bar) bar.insertAdjacentHTML('afterbegin', html`<span class="meta">项目已更新到修订 ${revision}</span><button type="button" class="button" data-action="reload">载入最新</button>`.value);
+        if (bar)
+          bar.insertAdjacentHTML(
+            'afterbegin',
+            html`<span class="meta">项目已更新到修订 ${revision}</span><button type="button" class="button" data-action="reload">载入最新</button>`
+              .value,
+          );
       }
       return;
     }
@@ -229,7 +267,9 @@ const actions: Record<string, (element: HTMLElement, event: MouseEvent) => void>
     state.view = element.dataset.view as View;
     render();
   },
-  reload: () => { if (state.project) void work('正在载入最新版', () => loadProject(state.project!.id)); },
+  reload: () => {
+    if (state.project) void work('正在载入最新版', () => loadProject(state.project!.id));
+  },
   'select-shot': (element, event) => {
     const sid = element.dataset.id ?? '';
     if (event.shiftKey) {
@@ -241,7 +281,8 @@ const actions: Record<string, (element: HTMLElement, event: MouseEvent) => void>
   open: (element) => {
     const target = readTarget(element);
     if (!target) return;
-    if (target.kind === 'batch') state.highlight = state.highlight === target.id && state.target?.kind === 'batch' ? null : target.id;
+    if (target.kind === 'batch')
+      state.highlight = state.highlight === target.id && state.target?.kind === 'batch' ? null : target.id;
     state.target = target;
     render();
     app.querySelector<HTMLElement>('#timeline-panel-title')?.focus({ preventScroll: true });
@@ -251,9 +292,15 @@ const actions: Record<string, (element: HTMLElement, event: MouseEvent) => void>
     state.highlight = null;
     render();
   },
-  'zoom-in': () => { state.zoom = zoomOverview(app, state.zoom, state.zoom + 1); },
-  'zoom-out': () => { state.zoom = zoomOverview(app, state.zoom, state.zoom - 1); },
-  'zoom-fit': () => { state.zoom = zoomOverview(app, state.zoom, 0); },
+  'zoom-in': () => {
+    state.zoom = zoomOverview(app, state.zoom, state.zoom + 1);
+  },
+  'zoom-out': () => {
+    state.zoom = zoomOverview(app, state.zoom, state.zoom - 1);
+  },
+  'zoom-fit': () => {
+    state.zoom = zoomOverview(app, state.zoom, 0);
+  },
   'review-shot': (element, event) => {
     const project = state.project!;
     const sid = element.dataset.id ?? '';
@@ -279,7 +326,12 @@ const actions: Record<string, (element: HTMLElement, event: MouseEvent) => void>
     render();
   },
   'review-batch': (element) => {
-    Object.assign(state, { view: 'review', batchId: element.dataset.id ?? null, takeId: element.dataset.take ?? null, reviewShotId: null });
+    Object.assign(state, {
+      view: 'review',
+      batchId: element.dataset.id ?? null,
+      takeId: element.dataset.take ?? null,
+      reviewShotId: null,
+    });
     render();
   },
   take: (element) => {
@@ -311,7 +363,11 @@ const actions: Record<string, (element: HTMLElement, event: MouseEvent) => void>
   'take-status': (element) => {
     const current = currentTake();
     const status = element.dataset.status as Take['status'];
-    if (current) review({ type: 'set_take_status', batch_id: current.batchId, take_id: current.take.id, status }, status === 'approved' ? '已标记通过' : '已标记返工');
+    if (current)
+      review(
+        { type: 'set_take_status', batch_id: current.batchId, take_id: current.take.id, status },
+        status === 'approved' ? '已标记通过' : '已标记返工',
+      );
   },
   'select-take': () => {
     const current = currentTake();
@@ -332,10 +388,17 @@ const actions: Record<string, (element: HTMLElement, event: MouseEvent) => void>
     const batchId = element.dataset.batchId;
     const label = element.dataset.name ?? '';
     if (!assetId) return;
-    review({ type: 'remove_reference_image', asset_id: assetId, shot_id: shotId, batch_id: batchId }, `已删除参考图 ${label}`);
+    review(
+      { type: 'remove_reference_image', asset_id: assetId, shot_id: shotId, batch_id: batchId },
+      `已删除参考图 ${label}`,
+    );
   },
   preview: (element) => {
-    const items = [...(element.closest('[data-gallery]') ?? element.parentElement!).querySelectorAll<HTMLElement>('[data-action="preview"]')];
+    const items = [
+      ...(element.closest('[data-gallery]') ?? element.parentElement!).querySelectorAll<HTMLElement>(
+        '[data-action="preview"]',
+      ),
+    ];
     const entries = items.map((item) => ({
       name: item.dataset.name ?? '',
       url: item.dataset.url ?? '',
@@ -380,7 +443,8 @@ document.addEventListener('click', (event) => {
 
 document.addEventListener('change', (event) => {
   const element = event.target as HTMLElement;
-  if (element.id === 'project-select') void work('正在打开项目', () => loadProject((element as HTMLSelectElement).value));
+  if (element.id === 'project-select')
+    void work('正在打开项目', () => loadProject((element as HTMLSelectElement).value));
   if (element.id === 'overview-shot-jump') selectShot((element as HTMLSelectElement).value);
 });
 
@@ -420,11 +484,15 @@ app.addEventListener('keydown', (event) => {
   app.querySelector<HTMLElement>('[data-timeline-ruler]')?.focus({ preventScroll: true });
 });
 
-app.addEventListener('wheel', (event) => {
-  if (!event.ctrlKey || !(event.target as Element).closest('.overview-viewport')) return;
-  event.preventDefault();
-  state.zoom = zoomOverview(app, state.zoom, state.zoom + (event.deltaY < 0 ? 1 : -1), event.clientX);
-}, { passive: false });
+app.addEventListener(
+  'wheel',
+  (event) => {
+    if (!event.ctrlKey || !(event.target as Element).closest('.overview-viewport')) return;
+    event.preventDefault();
+    state.zoom = zoomOverview(app, state.zoom, state.zoom + (event.deltaY < 0 ? 1 : -1), event.clientX);
+  },
+  { passive: false },
+);
 
 async function start(): Promise<void> {
   [state.projects, state.cards] = await Promise.all([
@@ -435,7 +503,9 @@ async function start(): Promise<void> {
   const id = state.projects.find((item) => item.id === remembered)?.id ?? state.projects[0]?.id;
   if (id) await loadProject(id);
   else render();
-  window.setInterval(() => { void poll(); }, POLL_MS);
+  window.setInterval(() => {
+    void poll();
+  }, POLL_MS);
 }
 
 void work('正在载入', start);
