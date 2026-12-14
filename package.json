@@ -12,7 +12,7 @@
     "format:web": "biome check --write web tests scripts commitlint.config.mjs",
     "check:version": "node scripts/check-ssot.mjs",
     "check:rust": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features -- -D warnings",
-    "check": "pnpm run check:rust && pnpm run check:biome && pnpm run check:ts && pnpm run check:version && cargo test --workspace --locked && git diff --exit-code -- web/generated && pnpm run build:web",
+    "check": "pnpm run check:rust && pnpm run check:biome && pnpm run check:ts && pnpm run check:version && pnpm run build:web && cargo test --workspace --locked && git diff --exit-code -- web/generated",
     "test:e2e": "pnpm run build:web && cargo build && node tests/e2e.mjs"
   },
   "devDependencies": {

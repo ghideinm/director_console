@@ -18,6 +18,7 @@ echo "[pre-commit] Running Rust, Biome, TypeScript, and SSOT checks..."
 "$PNPM" run check:ts
 "$PNPM" run check:version
 
-echo "[pre-commit] Running Rust unit tests and verifying ts-rs bindings..."
+echo "[pre-commit] Building web assets and running Rust unit tests..."
+"$PNPM" run build:web
 cargo test --workspace --locked
 git diff --exit-code -- web/generated
