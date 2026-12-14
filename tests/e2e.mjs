@@ -246,9 +246,13 @@ async function verifyReview(page, project, tool) {
     `document.querySelector('#review-video').dataset.takeId === ${JSON.stringify(first.id)} && document.querySelector('#review-video').readyState >= 1`,
     '切换到 v01',
   );
-  await page.click('.chain-step[data-frame="60"]');
   await page.until(
-    `Math.abs(document.querySelector('#review-video').currentTime - 2) < 0.01 && document.querySelector('#review-shot').value.includes('S02')`,
+    `document.querySelector('.review-pin-panel .pin-segment[data-shot="S02"]')`,
+    '显示推针分段条中的 S02',
+  );
+  await page.click('.shot-item[data-action="review-shot"][data-id="S02"]');
+  await page.until(
+    `document.querySelector('#review-video').dataset.takeId === ${JSON.stringify(first.id)} && Math.abs(document.querySelector('#review-video').currentTime - 2) < 0.01 && document.querySelector('#review-shot').value.includes('S02')`,
     '跳到 S02 段',
   );
 

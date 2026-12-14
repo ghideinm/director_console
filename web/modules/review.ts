@@ -327,6 +327,11 @@ export function bindReview(
 /** Seeks a video to a source frame using its frame index. */
 export async function seekFrame(video: HTMLVideoElement, frame: number): Promise<void> {
   const times = await loadFrames(video.src);
+  if (video.readyState < 1) {
+    await new Promise<void>((resolve) => {
+      video.addEventListener('loadedmetadata', () => resolve(), { once: true });
+    });
+  }
   video.pause();
   video.currentTime = frameSeconds(times, Math.max(0, Math.min(times.length - 1, frame)));
 }

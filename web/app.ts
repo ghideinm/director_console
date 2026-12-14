@@ -310,7 +310,13 @@ const actions: Record<string, (element: HTMLElement, event: MouseEvent) => void>
     }
     const batch = batchOf(project, sid);
     if (!batch) return;
-    Object.assign(state, { view: 'review', batchId: batch.id, takeId: null, reviewShotId: sid });
+    const sameBatch = state.batchId === batch.id;
+    Object.assign(state, {
+      view: 'review',
+      batchId: batch.id,
+      takeId: sameBatch ? state.takeId : null,
+      reviewShotId: sid,
+    });
     render();
     const video = currentVideo();
     const { from } = batchWindow(project, batch, sid);
