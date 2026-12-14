@@ -4,15 +4,17 @@
 
 ## 1. 构建并安装二进制
 
-在仓库根目录执行：
+在仓库根目录先构建内嵌前端，再安装单文件二进制：
 
 ```sh
+pnpm install --frozen-lockfile
+pnpm run build:web
 cargo install --path .
 ```
 
-确认 `director_console` 已加入 `PATH`（默认位于 `~/.cargo/bin/director_console`），并确认本机已安装 `ffprobe`。
+确认 `director_console` 已加入 `PATH`（默认位于 `~/.cargo/bin/director_console`），并确认本机已安装 FFmpeg 5.1+（`ffmpeg`、`ffprobe`）。
 
-> 若希望指定固定项目目录而非默认目录，可在各客户端配置的 `args` 中追加 `"--data-dir", "/你的/projects路径"`。
+> 若希望指定固定项目目录而非默认目录，可在各客户端配置的 `args` 中追加 `"--data-dir", "/你的/projects路径"`（或设置环境变量 `DIRECTOR_DATA_DIR`）。
 > 接入 MCP 时可同时运行 `director_console serve` 在浏览器中实时审片；双方共享同一个 SQLite 存储与 `revision` 并发锁。
 
 ## 2. 各客户端接入方式

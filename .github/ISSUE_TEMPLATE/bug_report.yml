@@ -1,0 +1,31 @@
+name: Bug Report
+description: Report a bug, regression, or compatibility issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: e.g. v0.1.0
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS, Browser & FFmpeg Environment
+      placeholder: e.g. Linux x86_64 / Chrome 131 / FFmpeg 6.1
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue and clear steps to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs / Error Output
+      render: text
