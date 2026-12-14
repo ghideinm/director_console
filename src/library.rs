@@ -415,3 +415,118 @@ pub fn publish_character(
     )?;
     Ok((project, card))
 }
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::project::Store;
+
+    fn temp_store() -> (TempDir, Store) {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path()).unwrap();
+        (dir, store)
+    }
+
+    fn payload(name: &str, description: &str) -> CardPayload {
+        CardPayload {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            notes: vec![Note {
+                id: "n1".into(),
+                title: "特征".into(),
+                content: "风衣、手电".into(),
+            }],
+            image_ids: None,
+            audio_labels: None,
+        }
+    }
+
+    #[test]
+    fn card_crud_validates_names_sorts_and_deletes() {
+        let (_dir, store) = temp_store();
+        assert!(matches!(
+            save_card(&store, None, payload("   ", "")),
+            Err(StoreError::Invalid(_))
+        ));
+
+        let b = save_card(&store, None, payload(" 值班员 ", "夜班守门")).unwrap();
+        let a = save_card(&store, None, payload("访客", "敲门人")).unwrap();
+        assert_eq!(b.name, "值班员");
+
+        let listed = list_cards(&store).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, b.id);
+        assert_eq!(listed[1].id, a.id);
+
+        let updated = save_card(&store, Some(&b.id), payload("老值班员", "更新简介")).unwrap();
+        assert_eq!(updated.id, b.id);
+        assert_eq!(updated.name, "老值班员");
+        assert_eq!(updated.description, "更新简介");
+
+        assert!(matches!(
+            remove_card_media(&store, &b.id, "missing-asset"),
+            Err(StoreError::NotFound)
+        ));
+        assert!(matches!(
+            add_card_media(&store, &b.id, AssetKind::Video, Path::new("clip.mp4"), ""),
+            Err(StoreError::Invalid(_))
+        ));
+
+        delete_card(&store, &b.id).unwrap();
+        assert!(matches!(get_card(&store, &b.id), Err(StoreError::NotFound)));
+    }
+
+    #[test]
+    fn import_card_and_publish_character_link_and_enforce_revisions() {
+        let (_dir, store) = temp_store();
+        let project = store.create("夜班".into(), "停电值班".into()).unwrap();
+        let card = save_card(&store, None, payload("值班员", "初始设定")).unwrap();
+
+        let err = import_card(&store, &project.id, 99, &card.id, None).unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::Conflict {
+                expected: 99,
+                actual: 0
+            }
+        ));
+
+        let imported = import_card(&store, &project.id, project.revision, &card.id, None).unwrap();
+        assert_eq!(imported.revision, 1);
+        assert_eq!(imported.draft.characters.len(), 1);
+        let character = &imported.draft.characters[0];
+        assert_eq!(character.id, "C01");
+        assert_eq!(character.library_card_id.as_deref(), Some(card.id.as_str()));
+
+        // Re-importing the same card updates the linked character instead of duplicating it.
+        let _ = save_card(&store, Some(&card.id), payload("值班员", "二版设定")).unwrap();
+        let reimported =
+            import_card(&store, &project.id, imported.revision, &card.id, None).unwrap();
+        assert_eq!(reimported.draft.characters.len(), 1);
+        assert_eq!(reimported.draft.characters[0].description, "二版设定");
+
+        // Publishing back updates the linked card in place and preserves revision concurrency.
+        let patched = store
+            .apply(
+                &project.id,
+                Some(reimported.revision),
+                vec![Change::Upsert {
+                    collection: Collection::Characters,
+                    item: serde_json::json!({ "id": "C01", "description": "终版设定" })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    before: None,
+                }],
+            )
+            .unwrap();
+        let (published_project, published_card) =
+            publish_character(&store, &project.id, patched.revision, "C01").unwrap();
+        assert_eq!(published_card.id, card.id);
+        assert_eq!(published_card.description, "终版设定");
+        assert_eq!(published_project.revision, patched.revision + 1);
+        assert_eq!(list_cards(&store).unwrap().len(), 1);
+    }
+}

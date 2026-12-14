@@ -39,17 +39,33 @@ enum Action {
 }
 
 fn resolve_data_dir(explicit: Option<PathBuf>) -> PathBuf {
+    let env_dir = env::var_os("DIRECTOR_DATA_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    resolve_data_dir_with(
+        explicit,
+        env_dir,
+        Path::new("projects").is_dir(),
+        default_user_data_dir(),
+    )
+}
+
+fn resolve_data_dir_with(
+    explicit: Option<PathBuf>,
+    env_dir: Option<PathBuf>,
+    cwd_projects_exists: bool,
+    user_data_dir: Option<PathBuf>,
+) -> PathBuf {
     if let Some(dir) = explicit {
         return dir;
     }
-    if let Some(dir) = env::var_os("DIRECTOR_DATA_DIR").filter(|value| !value.is_empty()) {
-        return PathBuf::from(dir);
+    if let Some(dir) = env_dir {
+        return dir;
     }
-    let cwd_projects = Path::new("projects");
-    if cwd_projects.is_dir() {
-        return cwd_projects.to_path_buf();
+    if cwd_projects_exists {
+        return PathBuf::from("projects");
     }
-    default_user_data_dir().unwrap_or_else(|| cwd_projects.to_path_buf())
+    user_data_dir.unwrap_or_else(|| PathBuf::from("projects"))
 }
 
 fn default_user_data_dir() -> Option<PathBuf> {
@@ -117,5 +133,44 @@ async fn main() -> anyhow::Result<()> {
     }) {
         Action::Serve { port, web_dir } => server::serve(store, port, web_dir).await,
         Action::Mcp => mcp::serve_stdio(&store),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_data_dir_follows_precedence() {
+        assert_eq!(
+            resolve_data_dir_with(
+                Some(PathBuf::from("/cli")),
+                Some(PathBuf::from("/env")),
+                true,
+                Some(PathBuf::from("/user")),
+            ),
+            PathBuf::from("/cli")
+        );
+        assert_eq!(
+            resolve_data_dir_with(
+                None,
+                Some(PathBuf::from("/env")),
+                true,
+                Some(PathBuf::from("/user")),
+            ),
+            PathBuf::from("/env")
+        );
+        assert_eq!(
+            resolve_data_dir_with(None, None, true, Some(PathBuf::from("/user"))),
+            PathBuf::from("projects")
+        );
+        assert_eq!(
+            resolve_data_dir_with(None, None, false, Some(PathBuf::from("/user"))),
+            PathBuf::from("/user")
+        );
+        assert_eq!(
+            resolve_data_dir_with(None, None, false, None),
+            PathBuf::from("projects")
+        );
     }
 }

@@ -387,3 +387,170 @@ async fn get_card_media(
     let path = blocking(move || Ok(library::card_media_path(&store, &card_id, &asset_id)?)).await?;
     Ok(ServeFile::new(path).oneshot(request).await?.into_response())
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::Method;
+    use serde_json::Value;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::project::Store;
+
+    fn test_app() -> (TempDir, Store, Router) {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path()).unwrap();
+        let local = LocalOrigin {
+            ip: "127.0.0.1:7356".into(),
+            host: "localhost:7356".into(),
+        };
+        let router = build_router(store.clone(), local, None).unwrap();
+        (dir, store, router)
+    }
+
+    fn local_get(uri: &str) -> Request {
+        Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:7356")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn loopback_guard_blocks_foreign_host_origin_and_cross_site() {
+        let (_dir, _store, app) = test_app();
+
+        // Foreign Host
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/projects")
+                    .header(header::HOST, "evil.example:7356")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // Foreign Origin with loopback Host
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/projects")
+                    .header(header::HOST, "127.0.0.1:7356")
+                    .header(header::ORIGIN, "http://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // Cross-site fetch
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/projects")
+                    .header(header::HOST, "127.0.0.1:7356")
+                    .header("sec-fetch-site", "cross-site")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // Allowed localhost Host + matching Origin
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/projects")
+                    .header(header::HOST, "localhost:7356")
+                    .header(header::ORIGIN, "http://localhost:7356")
+                    .header("sec-fetch-site", "same-origin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+
+    #[tokio::test]
+    async fn embedded_web_and_api_routes_return_expected_statuses_and_headers() {
+        let (_dir, store, app) = test_app();
+        let created = store.create("测试片".into(), "简介".into()).unwrap();
+
+        let root = app.clone().oneshot(local_get("/")).await.unwrap();
+        assert_eq!(root.status(), StatusCode::OK);
+        assert_eq!(
+            root.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(root.headers()[header::CACHE_CONTROL], "no-store");
+
+        let css = app.clone().oneshot(local_get("/style.css")).await.unwrap();
+        assert_eq!(css.status(), StatusCode::OK);
+        assert_eq!(
+            css.headers()[header::CONTENT_TYPE],
+            "text/css; charset=utf-8"
+        );
+
+        let app_js = app.clone().oneshot(local_get("/app.js")).await.unwrap();
+        assert_eq!(app_js.status(), StatusCode::OK);
+        assert_eq!(
+            app_js.headers()[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+
+        let missing_module = app
+            .clone()
+            .oneshot(local_get("/modules/does-not-exist.js"))
+            .await
+            .unwrap();
+        assert_eq!(missing_module.status(), StatusCode::NOT_FOUND);
+
+        let missing_project = app
+            .clone()
+            .oneshot(local_get("/api/projects/not-a-uuid"))
+            .await
+            .unwrap();
+        assert_eq!(missing_project.status(), StatusCode::NOT_FOUND);
+
+        let rev_res = app
+            .clone()
+            .oneshot(local_get(&format!("/api/projects/{}/revision", created.id)))
+            .await
+            .unwrap();
+        assert_eq!(rev_res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(rev_res.into_body(), 1024 * 16)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["revision"], 0);
+
+        // Invalid review request maps StoreError::Invalid -> 400 Bad Request
+        let bad_review = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/projects/{}/review", created.id))
+                    .header(header::HOST, "127.0.0.1:7356")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"type":"toggle_shot_batch","batch_id":"M99","shot_id":"S01"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_review.status(), StatusCode::BAD_REQUEST);
+    }
+}

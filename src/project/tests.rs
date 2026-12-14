@@ -745,9 +745,8 @@ fn set_batch_segments_updates_and_resets_cut_points() {
 #[test]
 #[ignore]
 fn real_projects_upgrade_and_validate() {
-    let Ok(source) = std::env::var("DIRECTOR_MIGRATION_SAMPLES") else {
-        return;
-    };
+    let source = std::env::var("DIRECTOR_MIGRATION_SAMPLES")
+        .expect("请设置 DIRECTOR_MIGRATION_SAMPLES=<数据目录> 后再运行此 --ignored 迁移校验测试");
     let directory = TestDirectory::default();
     fs::create_dir_all(&directory.0).unwrap();
     for entry in fs::read_dir(source).unwrap() {
