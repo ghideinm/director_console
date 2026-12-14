@@ -741,6 +741,59 @@ fn set_batch_segments_updates_and_resets_cut_points() {
     );
 }
 
+#[test]
+fn external_projects_create_open_update_path_and_close_keep_files() {
+    let data_dir = TestDirectory::default();
+    let external_root = TestDirectory::default();
+    let store = data_dir.store();
+
+    // Create directly at an external directory
+    let ext_dir = external_root.0.join("episode-1");
+    let created = store
+        .create_at("外部项目".into(), "独立存放".into(), Some(ext_dir.clone()))
+        .unwrap();
+    let db_file = ext_dir.join(DATABASE);
+    assert!(db_file.is_file());
+    assert!(!data_dir.0.join(&created.id).exists());
+
+    let listed = store.list().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, created.id);
+    assert_eq!(listed[0].title, "外部项目");
+    assert_eq!(
+        listed[0].path.as_deref(),
+        Some(ext_dir.canonicalize().unwrap().to_str().unwrap())
+    );
+
+    // Close removes it from registry without deleting files on disk
+    store.close(&created.id).unwrap();
+    assert!(store.list().unwrap().is_empty());
+    assert!(db_file.is_file());
+
+    // Open via project.sqlite3 file path re-mounts it
+    let opened = store.open(&db_file).unwrap();
+    assert_eq!(opened.id, created.id);
+    assert_eq!(store.list().unwrap().len(), 1);
+
+    // Moving the folder and calling open() updates the registered path
+    let moved_dir = external_root.0.join("episode-1-moved");
+    fs::rename(&ext_dir, &moved_dir).unwrap();
+    let reopened = store.open(&moved_dir).unwrap();
+    assert_eq!(reopened.id, created.id);
+    assert_eq!(
+        reopened.path.as_deref(),
+        Some(moved_dir.canonicalize().unwrap().to_str().unwrap())
+    );
+    assert_eq!(store.load(&created.id).unwrap().title, "外部项目");
+
+    // Default-dir project cannot be closed via close()
+    let internal = store.create("内置项目".into(), String::new()).unwrap();
+    assert!(matches!(
+        store.close(&internal.id),
+        Err(StoreError::Invalid(_))
+    ));
+}
+
 /// Upgrades copies of real project databases: `DIRECTOR_MIGRATION_SAMPLES=<data dir> cargo test -- --ignored`.
 #[test]
 #[ignore]

@@ -8,7 +8,8 @@ mod change;
 mod migrate;
 mod validate;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::env;
 use std::fmt;
 use std::fs::{self};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ use uuid::Uuid;
 pub use change::{Attach, Change, Collection, DraftInput, SegmentRangeInput};
 
 const DATABASE: &str = "project.sqlite3";
+const REGISTRY: &str = "registry.json";
 const DEFAULT_FPS: u32 = 24;
 pub const SCHEMA_VERSION: u32 = 2;
 
@@ -114,6 +116,9 @@ pub struct ProjectSummary {
     #[ts(type = "number")]
     pub revision: u64,
     pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema, TS)]
@@ -568,14 +573,34 @@ impl Store {
     }
 
     pub fn list(&self) -> Result<Vec<ProjectSummary>> {
+        let registry = self.read_registry()?;
+        let mut seen = HashSet::new();
         let mut projects = Vec::new();
+        for (id, dir) in &registry {
+            if !is_project_id(id) || !dir.join(DATABASE).is_file() {
+                continue;
+            }
+            match load_from_dir(dir) {
+                Ok(project) if project.id == *id => {
+                    seen.insert(project.id.clone());
+                    projects.push(ProjectSummary {
+                        id: project.id,
+                        revision: project.revision,
+                        title: project.title,
+                        path: Some(dir.display().to_string()),
+                    });
+                }
+                Ok(_) | Err(StoreError::NotFound) => continue,
+                Err(error) => return Err(error),
+            }
+        }
         for entry in fs::read_dir(&self.root).context("读取项目目录")? {
             let entry = entry.context("读取项目目录条目")?;
             let name = entry.file_name();
             let Some(id) = name.to_str().filter(|id| is_project_id(id)) else {
                 continue;
             };
-            if !entry.path().join(DATABASE).is_file() {
+            if seen.contains(id) || !entry.path().join(DATABASE).is_file() {
                 continue;
             }
             match self.load(id) {
@@ -583,6 +608,7 @@ impl Store {
                     id: project.id,
                     revision: project.revision,
                     title: project.title,
+                    path: None,
                 }),
                 Err(StoreError::NotFound) => continue,
                 Err(error) => return Err(error),
@@ -596,7 +622,17 @@ impl Store {
         Ok(projects)
     }
 
+    #[cfg(test)]
     pub fn create(&self, title: String, premise: String) -> Result<Project> {
+        self.create_at(title, premise, None)
+    }
+
+    pub fn create_at(
+        &self,
+        title: String,
+        premise: String,
+        path: Option<PathBuf>,
+    ) -> Result<Project> {
         validate::nonempty(&title, "项目名称")?;
         let project = Project {
             schema_version: SCHEMA_VERSION,
@@ -610,28 +646,130 @@ impl Store {
             tracks: Vec::new(),
             assets: Vec::new(),
         };
-        let pending = self.root.join(format!(".create-{}", project.id));
-        fs::create_dir(&pending).context("创建项目目录")?;
-        let result = initialize(&pending.join(DATABASE), &project).and_then(|()| {
-            fs::rename(&pending, self.root.join(&project.id)).context("保存新建项目")?;
+        let Some(raw_path) = path else {
+            let pending = self.root.join(format!(".create-{}", project.id));
+            fs::create_dir(&pending).context("创建项目目录")?;
+            let result = initialize(&pending.join(DATABASE), &project).and_then(|()| {
+                fs::rename(&pending, self.root.join(&project.id)).context("保存新建项目")?;
+                Ok(())
+            });
+            if let Err(error) = result {
+                let _ = fs::remove_dir_all(pending);
+                return Err(error);
+            }
+            return Ok(project);
+        };
+
+        let target_dir = resolve_create_dir(&raw_path)?;
+        if target_dir.join(DATABASE).exists() {
+            return Err(invalid(format!(
+                "{} 已存在项目数据库，请使用打开项目功能",
+                target_dir.display()
+            )));
+        }
+        fs::create_dir_all(&target_dir)
+            .with_context(|| format!("创建项目目录 {}", target_dir.display()))?;
+        let canonical = target_dir
+            .canonicalize()
+            .with_context(|| format!("打开项目目录 {}", target_dir.display()))?;
+        let pending_db = canonical.join(format!(".create-{}.sqlite3", project.id));
+        let result = initialize(&pending_db, &project).and_then(|()| {
+            fs::rename(&pending_db, canonical.join(DATABASE)).context("保存新建项目")?;
             Ok(())
         });
         if let Err(error) = result {
-            let _ = fs::remove_dir_all(pending);
+            let _ = fs::remove_file(pending_db);
             return Err(error);
         }
+        if !self.is_default_project_dir(&project.id, &canonical) {
+            let mut registry = self.read_registry()?;
+            registry.insert(project.id.clone(), canonical);
+            self.write_registry(&registry)?;
+        }
         Ok(project)
+    }
+
+    pub fn open(&self, path: &Path) -> Result<ProjectSummary> {
+        let dir = resolve_existing_project_dir(path)?;
+        let project = load_from_dir(&dir)?;
+        if !is_project_id(&project.id) {
+            return Err(invalid("项目文件中的项目 ID 无效"));
+        }
+        let external = !self.is_default_project_dir(&project.id, &dir);
+        if external {
+            let mut registry = self.read_registry()?;
+            registry.insert(project.id.clone(), dir.clone());
+            self.write_registry(&registry)?;
+        }
+        Ok(ProjectSummary {
+            id: project.id,
+            revision: project.revision,
+            title: project.title,
+            path: external.then(|| dir.display().to_string()),
+        })
+    }
+
+    pub fn close(&self, id: &str) -> Result<()> {
+        if !is_project_id(id) {
+            return Err(StoreError::NotFound);
+        }
+        let mut registry = self.read_registry()?;
+        if registry.remove(id).is_some() {
+            self.write_registry(&registry)?;
+            return Ok(());
+        }
+        if self.root.join(id).join(DATABASE).is_file() {
+            return Err(invalid(
+                "该项目位于默认数据目录中，仅外部挂载的项目可移出列表",
+            ));
+        }
+        Err(StoreError::NotFound)
     }
 
     pub fn project_dir(&self, id: &str) -> Result<PathBuf> {
         if !is_project_id(id) {
             return Err(StoreError::NotFound);
         }
+        if let Some(dir) = self.read_registry()?.remove(id)
+            && dir.join(DATABASE).is_file()
+        {
+            return Ok(dir);
+        }
         let directory = self.root.join(id);
         if !directory.join(DATABASE).is_file() {
             return Err(StoreError::NotFound);
         }
         Ok(directory)
+    }
+
+    fn is_default_project_dir(&self, id: &str, canonical_dir: &Path) -> bool {
+        self.root
+            .join(id)
+            .canonicalize()
+            .is_ok_and(|default_dir| default_dir == canonical_dir)
+    }
+
+    fn read_registry(&self) -> Result<BTreeMap<String, PathBuf>> {
+        let path = self.root.join(REGISTRY);
+        if !path.is_file() {
+            return Ok(BTreeMap::new());
+        }
+        let raw = fs::read_to_string(&path).context("读取项目索引文件失败")?;
+        Ok(serde_json::from_str(&raw).context("解析项目索引文件失败")?)
+    }
+
+    fn write_registry(&self, registry: &BTreeMap<String, PathBuf>) -> Result<()> {
+        let pending = self.root.join(format!(".registry-{}.tmp", Uuid::new_v4()));
+        let bytes = serde_json::to_vec_pretty(registry)?;
+        fs::write(&pending, bytes).context("写入项目索引文件失败")?;
+        let target = self.root.join(REGISTRY);
+        if let Err(error) = fs::rename(&pending, &target) {
+            let _ = fs::remove_file(&pending);
+            return Err(anyhow::Error::new(error)
+                .context("保存项目索引文件失败")
+                .into());
+        }
+        Ok(())
     }
 
     pub fn media_path(&self, id: &str, asset: &Asset) -> Result<PathBuf> {
@@ -727,6 +865,76 @@ fn read_project(connection: &Connection) -> Result<Project> {
     let mut value: serde_json::Value = serde_json::from_str(&document)?;
     migrate::upgrade(&mut value).context("无法升级旧版项目数据")?;
     Ok(serde_json::from_value(value)?)
+}
+
+fn load_from_dir(dir: &Path) -> Result<Project> {
+    let connection =
+        Connection::open_with_flags(dir.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    read_project(&connection)
+}
+
+fn expand_user_path(raw: &Path) -> PathBuf {
+    let Some(text) = raw.to_str() else {
+        return raw.to_path_buf();
+    };
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn resolve_create_dir(raw: &Path) -> Result<PathBuf> {
+    let expanded = expand_user_path(raw);
+    if expanded.as_os_str().is_empty() {
+        return Err(invalid("项目路径不能为空"));
+    }
+    if expanded.file_name().is_some_and(|name| name == DATABASE) {
+        let parent = expanded
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .ok_or_else(|| invalid("请指定有效的项目目录路径"))?;
+        return Ok(parent.to_path_buf());
+    }
+    if expanded.is_file() {
+        return Err(invalid("目标路径是已有文件，请指定目录路径"));
+    }
+    Ok(expanded)
+}
+
+fn resolve_existing_project_dir(raw: &Path) -> Result<PathBuf> {
+    let expanded = expand_user_path(raw);
+    if expanded.as_os_str().is_empty() {
+        return Err(invalid("请提供项目目录或 project.sqlite3 路径"));
+    }
+    let dir = if expanded.is_file() {
+        if expanded.file_name().is_none_or(|name| name != DATABASE) {
+            return Err(invalid(format!("请指定项目目录或 {DATABASE} 文件")));
+        }
+        expanded
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .ok_or_else(|| invalid("无法定位项目所在目录"))?
+            .to_path_buf()
+    } else if expanded.is_dir() {
+        if !expanded.join(DATABASE).is_file() {
+            return Err(invalid(format!(
+                "未在 {} 中找到 {DATABASE}",
+                expanded.display()
+            )));
+        }
+        expanded
+    } else {
+        return Err(invalid(format!("路径不存在：{}", expanded.display())));
+    };
+    Ok(dir
+        .canonicalize()
+        .with_context(|| format!("无法打开项目目录 {}", dir.display()))?)
 }
 
 fn is_project_id(id: &str) -> bool {

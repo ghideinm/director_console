@@ -21,6 +21,21 @@
     </header>
     <div id="app" aria-live="off"></div>
     <div id="notifications" class="notifications" aria-live="polite" aria-atomic="true"></div>
+    <dialog id="open-project-dialog" class="open-project-dialog" aria-labelledby="open-project-title">
+      <div class="panel-heading">
+        <h2 id="open-project-title">打开本地项目</h2>
+        <button type="button" class="button button-icon" data-action="close-open-project-dialog" aria-label="关闭窗口">×</button>
+      </div>
+      <form data-form="open-project" class="open-project-form">
+        <label for="open-project-path">项目目录或 project.sqlite3 路径</label>
+        <input id="open-project-path" name="path" type="text" placeholder="/home/user/Videos/项目目录 或 .../project.sqlite3" autocomplete="off" required>
+        <p class="meta">仅将该项目登记到控制台列表，不会移动或修改原目录中的文件。</p>
+        <div class="open-project-actions">
+          <button type="button" class="button" data-action="close-open-project-dialog">取消</button>
+          <button type="submit" class="button button-primary">打开项目</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="reference-preview" class="reference-preview" aria-labelledby="reference-preview-name">
       <div class="panel-heading"><h2 id="reference-preview-name">参考图预览</h2><button type="button" id="reference-preview-close" class="button button-icon" aria-label="关闭参考图预览" autofocus>×</button></div>
       <div class="reference-preview-stage"><img id="reference-preview-image" alt=""><p id="reference-preview-error" class="description" hidden>参考图无法读取</p></div>

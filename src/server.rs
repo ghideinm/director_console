@@ -108,7 +108,9 @@ pub(crate) fn build_router(
     };
     Ok(web_routes
         .route("/api/projects", get(list))
+        .route("/api/projects/open", post(open_project))
         .route("/api/projects/{id}", get(load))
+        .route("/api/projects/{id}/close", post(close_project))
         .route("/api/projects/{id}/revision", get(revision))
         .route("/api/projects/{id}/review", post(review))
         .route("/api/projects/{id}/media/{asset_id}", get(get_media))
@@ -195,6 +197,29 @@ where
 
 async fn list(State(store): State<Store>) -> ApiResult<Json<Vec<ProjectSummary>>> {
     blocking(move || Ok(Json(store.list()?))).await
+}
+
+#[derive(Deserialize)]
+struct OpenProjectRequest {
+    path: PathBuf,
+}
+
+async fn open_project(
+    State(store): State<Store>,
+    Json(body): Json<OpenProjectRequest>,
+) -> ApiResult<Json<ProjectSummary>> {
+    blocking(move || Ok(Json(store.open(&body.path)?))).await
+}
+
+async fn close_project(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    blocking(move || {
+        store.close(&id)?;
+        Ok(Json(json!({ "closed": id })))
+    })
+    .await
 }
 
 async fn load(State(store): State<Store>, Path(id): Path<String>) -> ApiResult<Json<Project>> {
@@ -552,5 +577,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_review.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn open_and_close_external_project_via_http() {
+        let (_dir, store, app) = test_app();
+        let external = TempDir::new().unwrap();
+        let ext_dir = external.path().join("external-film");
+        let created = store
+            .create_at("外置片".into(), String::new(), Some(ext_dir.clone()))
+            .unwrap();
+        store.close(&created.id).unwrap();
+
+        let open_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/projects/open")
+                    .header(header::HOST, "127.0.0.1:7356")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "path": ext_dir.join("project.sqlite3") }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(open_res.status(), StatusCode::OK);
+        assert_eq!(store.list().unwrap().len(), 1);
+
+        let close_res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/projects/{}/close", created.id))
+                    .header(header::HOST, "127.0.0.1:7356")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(close_res.status(), StatusCode::OK);
+        assert!(store.list().unwrap().is_empty());
+        assert!(ext_dir.join("project.sqlite3").is_file());
     }
 }

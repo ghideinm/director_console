@@ -75,7 +75,7 @@ Users inspect the project and review batch videos in the local web viewer
 
 ## Available MCP Tools Summary
 
-- **Projects & Reads**: `list_projects`, `create_project`, `get_project`, `get_shot`, `get_draft_spec`, `get_video_frames`
+- **Projects & Reads**: `list_projects`, `create_project` (supports optional `path` for external project folders), `open_project`, `close_project`, `get_project`, `get_shot`, `get_draft_spec`, `get_video_frames`
 - **Atomic Writes**: `apply_changes` (batch/shot/track/scene/character/location upserts, removes, `reorder_shots`, `set_draft`, and review actions)
 - **Media & Handoffs**: `import_media`, `extract_batch_head`
 - **Export**: `check_export`, `export_edit_package`

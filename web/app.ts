@@ -22,6 +22,8 @@ const app = document.querySelector<HTMLDivElement>('#app')!;
 const picker = document.querySelector<HTMLDivElement>('#project-picker')!;
 const workStatus = document.querySelector<HTMLSpanElement>('#work-status')!;
 const notifications = document.querySelector<HTMLDivElement>('#notifications')!;
+const openProjectDialog = document.querySelector<HTMLDialogElement>('#open-project-dialog')!;
+const openProjectInput = document.querySelector<HTMLInputElement>('#open-project-path')!;
 const views: Record<View, string> = { overview: '总览', review: '视频审查' };
 const POLL_MS = 2000;
 
@@ -110,8 +112,14 @@ function setProject(project: Project): void {
   state.project = project;
   state.pending = null;
   if (!project.draft.shots.some((shot) => shot.id === state.shotId)) state.shotId = project.draft.shots[0]?.id ?? null;
-  const summary = { id: project.id, title: project.title, revision: project.revision };
   const index = state.projects.findIndex((entry) => entry.id === project.id);
+  const existing = index >= 0 ? state.projects[index] : undefined;
+  const summary: ProjectSummary = {
+    id: project.id,
+    title: project.title,
+    revision: project.revision,
+    ...(existing?.path ? { path: existing.path } : {}),
+  };
   if (index < 0) state.projects.push(summary);
   else state.projects[index] = summary;
   localStorage.setItem('director_console.project', project.id);
@@ -137,15 +145,20 @@ function render(): void {
   const sidebarEl = app.querySelector<HTMLElement>('.shot-sidebar');
   if (sidebarEl) state.sidebarScroll = sidebarEl.scrollTop;
 
-  picker.innerHTML = state.projects.length
-    ? html`<select id="project-select" aria-label="切换项目">${state.projects.map(
-        (item) => html`<option value="${item.id}" ${item.id === project?.id && 'selected'}>${item.title}</option>`,
-      )}</select>`.value
-    : '';
+  const currentSummary = project ? state.projects.find((item) => item.id === project.id) : undefined;
+  picker.innerHTML = html`${
+    state.projects.length > 0 &&
+    html`<select id="project-select" aria-label="切换项目">${state.projects.map(
+      (item) => html`<option value="${item.id}" ${item.id === project?.id && 'selected'}>${item.title}</option>`,
+    )}</select>`
+  }<button type="button" class="button button-small" data-action="open-project-dialog" title="打开任意位置的本地项目">打开本地…</button>${
+    currentSummary?.path &&
+    html`<button type="button" class="button button-small" data-action="close-project" title="仅从列表移出，不删除原文件（${currentSummary.path}）">移出列表</button>`
+  }`.value;
   document.title = project ? `${project.title} · 导演台` : '导演台';
   if (!project) {
     app.innerHTML =
-      html`<main class="empty-state"><h1>还没有项目</h1><p>在 Agent 中通过 director_console 的 MCP 工具创建项目，这里会自动显示。</p></main>`.value;
+      html`<main class="empty-state"><h1>还没有项目</h1><p>在 Agent 中通过 director_console 的 MCP 工具创建项目，或直接打开本机已有的项目目录。</p><p><button type="button" class="button button-primary" data-action="open-project-dialog">打开本地项目</button></p></main>`.value;
     return;
   }
   const tabs = html`<div class="project-bar"><nav class="tabs" aria-label="项目工作区">${(
@@ -430,6 +443,31 @@ const actions: Record<string, (element: HTMLElement, event: MouseEvent) => void>
       return ok;
     });
   },
+  'open-project-dialog': () => {
+    openProjectInput.value = '';
+    if (!openProjectDialog.open) openProjectDialog.showModal();
+    openProjectInput.focus();
+  },
+  'close-open-project-dialog': () => {
+    if (openProjectDialog.open) openProjectDialog.close();
+  },
+  'close-project': () => {
+    const project = state.project;
+    if (!project) return;
+    void work('正在移出列表', async () => {
+      await request<{ closed: string }>(`${projectUrl(project.id)}/close`, 'POST');
+      state.projects = state.projects.filter((item) => item.id !== project.id);
+      const next = state.projects[0]?.id;
+      if (next) {
+        await loadProject(next);
+      } else {
+        state.project = null;
+        localStorage.removeItem('director_console.project');
+        render();
+      }
+      notify(`已将「${project.title}」移出列表（原文件保留在磁盘）`);
+    });
+  },
 };
 
 document.addEventListener('mousedown', (event) => {
@@ -461,6 +499,21 @@ document.addEventListener('input', (event) => {
 
 document.addEventListener('submit', (event) => {
   const form = event.target as HTMLFormElement;
+  if (form.dataset.form === 'open-project') {
+    event.preventDefault();
+    const path = String(new FormData(form).get('path') ?? '').trim();
+    if (!path) return;
+    void work('正在打开本地项目', async () => {
+      const summary = await request<ProjectSummary>('/api/projects/open', 'POST', { path });
+      const index = state.projects.findIndex((entry) => entry.id === summary.id);
+      if (index < 0) state.projects.push(summary);
+      else state.projects[index] = summary;
+      if (openProjectDialog.open) openProjectDialog.close();
+      await loadProject(summary.id);
+      notify(`已打开本地项目「${summary.title}」`);
+    });
+    return;
+  }
   if (form.dataset.form !== 'comment') return;
   event.preventDefault();
   const current = currentTake();

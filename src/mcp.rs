@@ -304,6 +304,16 @@ struct CreateProject {
     title: String,
     #[serde(default)]
     premise: String,
+    /// Optional directory path (or .../project.sqlite3) where the project should be stored.
+    #[serde(default)]
+    path: Option<PathBuf>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct OpenProject {
+    /// Directory containing project.sqlite3, or the path to project.sqlite3 itself.
+    path: PathBuf,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -425,9 +435,22 @@ fn tools() -> &'static [Tool] {
             tool("list_projects", "List local projects with their IDs, titles and revisions.", |store, NoArgs {}| {
                 Ok(store.list()?)
             }),
-            tool("create_project", "Create an empty project.", |store, args: CreateProject| {
-                Ok(store.create(args.title, args.premise)?)
+            tool("create_project", "Create an empty project in the default data dir or at an optional local directory path.", |store, args: CreateProject| {
+                Ok(store.create_at(args.title, args.premise, args.path)?)
             }),
+            tool(
+                "open_project",
+                "Register and open an existing local project from any directory or project.sqlite3 path.",
+                |store, args: OpenProject| Ok(store.open(&args.path)?),
+            ),
+            tool(
+                "close_project",
+                "Remove an externally mounted project from the project list without deleting any files on disk.",
+                |store, args: ProjectArgs| {
+                    store.close(&args.project_id)?;
+                    Ok(json!({ "closed": args.project_id }))
+                },
+            ),
             tool(
                 "get_project",
                 "Load the whole project: draft, batches with versions and reviews, tracks and assets, plus ready_batch_ids (batches whose upstream handoff is approved).",
@@ -889,5 +912,38 @@ mod tests {
         let (failed, message) = tool(&store, "check_export", json!({ "project_id": id }));
         assert!(failed);
         assert_eq!(message, "请先为至少一个批次选用通过审查的版本");
+    }
+
+    #[test]
+    fn mcp_creates_opens_and_closes_external_projects() {
+        let dir = TempDir::new().unwrap();
+        let external = TempDir::new().unwrap();
+        let store = Store::new(dir.path()).unwrap();
+        let target_dir = external.path().join("ruins");
+
+        let (failed, created) = tool(
+            &store,
+            "create_project",
+            json!({ "title": "初入遗迹", "premise": "外置目录", "path": target_dir }),
+        );
+        assert!(!failed, "{created}");
+        let id = created["id"].as_str().unwrap().to_owned();
+        let db_path = target_dir.join("project.sqlite3");
+        assert!(db_path.is_file());
+
+        let (failed, closed) = tool(&store, "close_project", json!({ "project_id": id }));
+        assert!(!failed, "{closed}");
+        assert_eq!(closed["closed"], id);
+
+        let (_, listed) = tool(&store, "list_projects", json!({}));
+        assert_eq!(listed.as_array().unwrap().len(), 0);
+
+        let (failed, opened) = tool(&store, "open_project", json!({ "path": db_path }));
+        assert!(!failed, "{opened}");
+        assert_eq!(opened["id"], id);
+        assert_eq!(opened["title"], "初入遗迹");
+
+        let (_, listed) = tool(&store, "list_projects", json!({}));
+        assert_eq!(listed.as_array().unwrap().len(), 1);
     }
 }

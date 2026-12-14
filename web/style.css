@@ -138,11 +138,19 @@ small {
   background: var(--line);
 }
 .project-picker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   min-width: 125px;
-  max-width: min(280px, 35vw);
+  max-width: min(460px, 60vw);
 }
 .project-picker select {
+  flex: 1 1 auto;
+  min-width: 120px;
   padding-block: 6px;
+}
+.project-picker .button {
+  flex-shrink: 0;
 }
 .work-status {
   margin-left: auto;
@@ -1320,6 +1328,21 @@ dialog::backdrop {
     width: auto;
     max-height: min(72dvh, calc(100dvh - 64px));
   }
+}
+.open-project-form {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+.open-project-form label {
+  font-size: 13px;
+  color: var(--muted);
+}
+.open-project-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
 }
 .reference-preview {
   width: min(1120px, calc(100vw - 24px));

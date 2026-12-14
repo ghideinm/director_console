@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -405,6 +406,7 @@ async function run() {
     await verifyOverview(page, base);
     const reviewed = await verifyReview(page, project, tool);
     await verifyLiveRefresh(page, reviewed, tool);
+    await verifyExternalProjectMount(page, tool, directory);
     await verifyExportAndHandoff(project, tool, directory, env);
     assert.deepEqual(page.exceptions, [], '浏览器运行异常');
   } catch (error) {
@@ -422,6 +424,36 @@ async function run() {
   }
   if (primaryError) throw primaryError;
   if (cleanupError) throw cleanupError;
+}
+
+async function verifyExternalProjectMount(page, tool, directory) {
+  const extDir = join(directory, 'external-episode');
+  const external = await tool('create_project', {
+    title: '外置挂载片',
+    premise: '验证任意位置打开与移出',
+    path: extDir,
+  });
+  await tool('close_project', { project_id: external.id });
+
+  await page.click('[data-action="open-project-dialog"]');
+  await page.until(`document.querySelector('#open-project-dialog').open`, '打开本地项目弹窗');
+  const dbPath = join(extDir, 'project.sqlite3');
+  await page.evaluate(`(() => {
+    const input = document.querySelector('#open-project-path');
+    input.value = ${JSON.stringify(dbPath)};
+    document.querySelector('form[data-form="open-project"]').requestSubmit();
+  })()`);
+  await page.until(
+    `!document.querySelector('#open-project-dialog').open && document.title.includes('外置挂载片') && document.querySelector('[data-action="close-project"]')`,
+    '通过 project.sqlite3 路径打开外置项目',
+  );
+
+  await page.click('[data-action="close-project"]');
+  await page.until(
+    `!document.title.includes('外置挂载片') && !document.querySelector('[data-action="close-project"]')`,
+    '移出外置项目列表',
+  );
+  assert.equal(existsSync(dbPath), true, '移出列表后原 project.sqlite3 文件仍保留在磁盘');
 }
 
 for (const [name, code] of [
