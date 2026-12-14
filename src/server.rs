@@ -21,6 +21,10 @@ use crate::project::{
     TakeStatus,
 };
 
+mod embedded_web {
+    include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
+}
+
 struct ApiError(StatusCode, String);
 
 type ApiResult<T> = Result<T, ApiError>;
@@ -58,24 +62,51 @@ impl IntoResponse for ApiError {
     }
 }
 
-pub async fn serve(store: Store, port: u16) -> anyhow::Result<()> {
-    let web = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web");
-    let modules = web.join("dist/modules");
-    anyhow::ensure!(
-        web.join("dist/app.js").is_file() && modules.is_dir(),
-        "前端未构建，请在项目根目录运行 npm run build:web"
-    );
+pub async fn serve(store: Store, port: u16, web_dir: Option<PathBuf>) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let port = listener.local_addr()?.port();
     let local = LocalOrigin {
         ip: format!("127.0.0.1:{port}"),
         host: format!("localhost:{port}"),
     };
-    let app = Router::new()
-        .route_service("/", ServeFile::new(web.join("index.html")))
-        .route_service("/style.css", ServeFile::new(web.join("style.css")))
-        .route_service("/app.js", ServeFile::new(web.join("dist/app.js")))
-        .nest_service("/modules", ServeDir::new(modules))
+    let app = build_router(store, local, web_dir)?;
+    println!("导演控制台已启动 http://127.0.0.1:{port}");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+pub(crate) fn build_router(
+    store: Store,
+    local: LocalOrigin,
+    web_dir: Option<PathBuf>,
+) -> anyhow::Result<Router> {
+    let web_routes = match web_dir {
+        Some(web) => {
+            let modules = web.join("dist/modules");
+            anyhow::ensure!(
+                web.join("dist/app.js").is_file() && modules.is_dir(),
+                "指定的前端目录 {} 尚未构建，请运行 pnpm run build:web",
+                web.display()
+            );
+            Router::new()
+                .route_service("/", ServeFile::new(web.join("index.html")))
+                .route_service("/style.css", ServeFile::new(web.join("style.css")))
+                .route_service("/app.js", ServeFile::new(web.join("dist/app.js")))
+                .nest_service("/modules", ServeDir::new(modules))
+        }
+        None => {
+            anyhow::ensure!(
+                embedded_web::HAS_EMBEDDED_WEB,
+                "前端资源未内嵌，请先运行 pnpm run build:web 并重新编译，或使用 --web-dir 指定前端目录"
+            );
+            Router::new()
+                .route("/", get(|| async { serve_embedded("/") }))
+                .route("/style.css", get(|| async { serve_embedded("/style.css") }))
+                .route("/app.js", get(|| async { serve_embedded("/app.js") }))
+                .route("/modules/{*path}", get(serve_embedded_module))
+        }
+    };
+    Ok(web_routes
         .route("/api/projects", get(list))
         .route("/api/projects/{id}", get(load))
         .route("/api/projects/{id}/revision", get(revision))
@@ -92,10 +123,22 @@ pub async fn serve(store: Store, port: u16) -> anyhow::Result<()> {
         )
         .layer(middleware::from_fn(no_store))
         .layer(middleware::from_fn_with_state(local, require_loopback))
-        .with_state(store);
-    println!("导演控制台已启动 http://127.0.0.1:{port}");
-    axum::serve(listener, app).await?;
-    Ok(())
+        .with_state(store))
+}
+
+fn serve_embedded(path: &str) -> Response {
+    match embedded_web::embedded_asset(path) {
+        Some((content_type, bytes)) => (
+            [(header::CONTENT_TYPE, HeaderValue::from_static(content_type))],
+            bytes,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn serve_embedded_module(Path(path): Path<String>) -> Response {
+    serve_embedded(&format!("/modules/{path}"))
 }
 
 /// Scripts, data and media must never mix versions; thumbnails opt back into caching.
@@ -109,9 +152,9 @@ async fn no_store(request: Request, next: Next) -> Response {
 }
 
 #[derive(Clone)]
-struct LocalOrigin {
-    ip: String,
-    host: String,
+pub(crate) struct LocalOrigin {
+    pub(crate) ip: String,
+    pub(crate) host: String,
 }
 
 async fn require_loopback(
