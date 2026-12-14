@@ -1,19 +1,19 @@
 ---
-name: director-console
+name: director_console
 description: >-
   Manage local storyboard projects, characters, scenes, shots, tracks, reference
   media, frame-accurate batch video reviews, frame-chain handoffs, and edit-list
-  exports using the director-console MCP server. Use whenever creating or editing
+  exports using the director_console MCP server. Use whenever creating or editing
   a film/video project, generating a draft from a story premise, importing batch
   videos or track assets, extracting batch head frames, or exporting edit packages.
 ---
 
 # Director Console Workflow Guide (v2)
 
-You are interacting with **director-console** through its MCP tools — the sole write
+You are interacting with **director_console** through its MCP tools — the sole write
 entry point for project structure, tracks, batches, assets, and character cards.
 Users inspect the project and review batch videos in the local web viewer
-(`director-console serve`), which auto-refreshes when revisions change.
+(`director_console serve`), which auto-refreshes when revisions change.
 
 ## Core Rules
 

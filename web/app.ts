@@ -88,7 +88,7 @@ function setProject(project: Project): void {
   const index = state.projects.findIndex((entry) => entry.id === project.id);
   if (index < 0) state.projects.push(summary);
   else state.projects[index] = summary;
-  localStorage.setItem('director-console.project', project.id);
+  localStorage.setItem('director_console.project', project.id);
   render();
 }
 
@@ -117,7 +117,7 @@ function render(): void {
     : '';
   document.title = project ? `${project.title} · 导演台` : '导演台';
   if (!project) {
-    app.innerHTML = html`<main class="empty-state"><h1>还没有项目</h1><p>在 Agent 中通过 director-console 的 MCP 工具创建项目，这里会自动显示。</p></main>`.value;
+    app.innerHTML = html`<main class="empty-state"><h1>还没有项目</h1><p>在 Agent 中通过 director_console 的 MCP 工具创建项目，这里会自动显示。</p></main>`.value;
     return;
   }
   const tabs = html`<div class="project-bar"><nav class="tabs" aria-label="项目工作区">${(Object.keys(views) as View[]).map((view) =>
@@ -431,7 +431,7 @@ async function start(): Promise<void> {
     request<ProjectSummary[]>('/api/projects'),
     request<LibraryCard[]>('/api/character-cards').catch(() => []),
   ]);
-  const remembered = localStorage.getItem('director-console.project');
+  const remembered = localStorage.getItem('director_console.project');
   const id = state.projects.find((item) => item.id === remembered)?.id ?? state.projects[0]?.id;
   if (id) await loadProject(id);
   else render();

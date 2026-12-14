@@ -232,7 +232,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "director-console"
+name = "director_console"
 version = "0.1.0"
 dependencies = [
  "anyhow",

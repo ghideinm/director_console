@@ -16,11 +16,11 @@
 ```sh
 npm ci
 npm run build:web
-cargo install --path .      # 安装 director-console 到 ~/.cargo/bin
-director-console serve      # 打开 http://127.0.0.1:7356
+cargo install --path .      # 安装 director_console 到 ~/.cargo/bin
+director_console serve      # 打开 http://127.0.0.1:7356
 ```
 
-项目默认保存在仓库的 `projects/`，可用 `--data-dir` 指定其他目录。Agent 接入方式见 [跨 Agent 接入指南](docs/agent-integration.md)，工作流程见 [Skill](skills/director-console/SKILL.md)。
+项目默认保存在仓库的 `projects/`，可用 `--data-dir` 指定其他目录。Agent 接入方式见 [跨 Agent 接入指南](docs/agent-integration.md)，工作流程见 [Skill](skills/director_console/SKILL.md)。
 
 ## 网页
 

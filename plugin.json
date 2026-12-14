@@ -1,10 +1,10 @@
 {
-  "name": "director-console",
+  "name": "director_console",
   "displayName": "Director Console",
   "version": "0.1.0",
   "description": "Manage local storyboards, timelines, media assets, frame-accurate reviews, and edit-list exports via MCP.",
   "suggestedPrompts": [
-    "List my director-console projects and inspect the current storyboard status",
+    "List my director_console projects and inspect the current storyboard status",
     "Generate a storyboard draft for a project from its story premise",
     "Inspect shot S01 with its references, review comments, and frame handoffs"
   ]

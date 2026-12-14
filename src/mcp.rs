@@ -23,7 +23,7 @@ use crate::project::{
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 const DRAFT_SPEC_URI: &str = "director://specs/draft";
 const DRAFT_GUIDE: &str = include_str!("draft-guide.md");
-const INSTRUCTIONS: &str = "Local director-console MCP server; the web console only views projects and records reviews. \
+const INSTRUCTIONS: &str = "Local director_console MCP server; the web console only views projects and records reviews. \
 Read the project or shot first to learn its current revision, and pass it as expected_revision on every write. \
 apply_changes applies a list of changes atomically as one revision; prefer small upsert patches over rewriting whole collections. \
 A batch is one generation covering several shots; video versions, review comments and approval belong to batches.";
@@ -188,7 +188,7 @@ fn handle_initialize(params: Option<Value>) -> Value {
     json!({
         "protocolVersion": requested,
         "capabilities": { "tools": {}, "resources": {} },
-        "serverInfo": { "name": "director-console", "version": env!("CARGO_PKG_VERSION") },
+        "serverInfo": { "name": "director_console", "version": env!("CARGO_PKG_VERSION") },
         "instructions": INSTRUCTIONS
     })
 }

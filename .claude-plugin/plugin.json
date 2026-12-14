@@ -1,5 +1,5 @@
 {
-  "name": "director-console",
+  "name": "director_console",
   "version": "0.1.0",
   "description": "Manage local storyboards, timelines, media assets, frame-accurate reviews, and edit-list exports via MCP.",
   "skills": "./skills/",

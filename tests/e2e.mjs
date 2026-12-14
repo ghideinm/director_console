@@ -9,7 +9,11 @@ import { BrowserPage, chromeExecutable, launch } from './browser.mjs';
 
 const exec = promisify(execFile);
 const root = fileURLToPath(new URL('..', import.meta.url));
-const binary = join(resolve(root, process.env.CARGO_TARGET_DIR ?? 'target'), 'debug', 'director-console');
+const binary = join(
+  resolve(root, process.env.CARGO_TARGET_DIR ?? 'target'),
+  'debug',
+  process.platform === 'win32' ? 'director_console.exe' : 'director_console',
+);
 const signals = new AbortController();
 const signal = signals.signal;
 
@@ -30,7 +34,7 @@ async function generateMedia(directory, env) {
   return paths;
 }
 
-/** Runs MCP tool calls through `director-console mcp`, the agents' write interface. */
+/** Runs MCP tool calls through `director_console mcp`, the agents' write interface. */
 function mcpClient(dataDir, env) {
   return async function tool(name, args) {
     const child = spawn(binary, ['--data-dir', dataDir, 'mcp'], { env, stdio: ['pipe', 'pipe', 'inherit'] });
@@ -199,7 +203,7 @@ async function verifyExportAndHandoff(project, tool, directory, env) {
 }
 
 async function run() {
-  const directory = await mkdtemp(join(tmpdir(), 'director-console-e2e-'));
+  const directory = await mkdtemp(join(tmpdir(), 'director_console-e2e-'));
   const env = { ...process.env, TMPDIR: directory };
   const browserEnv = { ...env, XDG_CONFIG_HOME: join(directory, 'config'), XDG_CACHE_HOME: join(directory, 'cache') };
   let server;

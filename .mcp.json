@@ -1,7 +1,7 @@
 {
   "mcpServers": {
-    "director-console": {
-      "command": "director-console",
+    "director_console": {
+      "command": "director_console",
       "args": ["mcp"]
     }
   }
