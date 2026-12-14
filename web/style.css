@@ -1338,6 +1338,11 @@ dialog::backdrop {
   font-size: 13px;
   color: var(--muted);
 }
+.open-project-error {
+  margin: 0;
+  font-size: 13px;
+  color: #f48771;
+}
 .open-project-actions {
   display: flex;
   justify-content: flex-end;

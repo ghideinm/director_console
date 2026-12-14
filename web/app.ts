@@ -24,6 +24,7 @@ const workStatus = document.querySelector<HTMLSpanElement>('#work-status')!;
 const notifications = document.querySelector<HTMLDivElement>('#notifications')!;
 const openProjectDialog = document.querySelector<HTMLDialogElement>('#open-project-dialog')!;
 const openProjectInput = document.querySelector<HTMLInputElement>('#open-project-path')!;
+const openProjectError = document.querySelector<HTMLParagraphElement>('#open-project-error')!;
 const views: Record<View, string> = { overview: '总览', review: '视频审查' };
 const POLL_MS = 2000;
 
@@ -445,6 +446,8 @@ const actions: Record<string, (element: HTMLElement, event: MouseEvent) => void>
   },
   'open-project-dialog': () => {
     openProjectInput.value = '';
+    openProjectError.hidden = true;
+    openProjectError.textContent = '';
     if (!openProjectDialog.open) openProjectDialog.showModal();
     openProjectInput.focus();
   },
@@ -503,14 +506,21 @@ document.addEventListener('submit', (event) => {
     event.preventDefault();
     const path = String(new FormData(form).get('path') ?? '').trim();
     if (!path) return;
+    openProjectError.hidden = true;
+    openProjectError.textContent = '';
     void work('正在打开本地项目', async () => {
-      const summary = await request<ProjectSummary>('/api/projects/open', 'POST', { path });
-      const index = state.projects.findIndex((entry) => entry.id === summary.id);
-      if (index < 0) state.projects.push(summary);
-      else state.projects[index] = summary;
-      if (openProjectDialog.open) openProjectDialog.close();
-      await loadProject(summary.id);
-      notify(`已打开本地项目「${summary.title}」`);
+      try {
+        const summary = await request<ProjectSummary>('/api/projects/open', 'POST', { path });
+        const index = state.projects.findIndex((entry) => entry.id === summary.id);
+        if (index < 0) state.projects.push(summary);
+        else state.projects[index] = summary;
+        if (openProjectDialog.open) openProjectDialog.close();
+        await loadProject(summary.id);
+        notify(`已打开本地项目「${summary.title}」`);
+      } catch (error) {
+        openProjectError.textContent = error instanceof Error ? error.message : String(error);
+        openProjectError.hidden = false;
+      }
     });
     return;
   }

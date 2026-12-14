@@ -30,6 +30,7 @@
         <label for="open-project-path">项目目录或 project.sqlite3 路径</label>
         <input id="open-project-path" name="path" type="text" placeholder="/home/user/Videos/项目目录 或 .../project.sqlite3" autocomplete="off" required>
         <p class="meta">仅将该项目登记到控制台列表，不会移动或修改原目录中的文件。</p>
+        <p id="open-project-error" class="open-project-error" role="alert" hidden></p>
         <div class="open-project-actions">
           <button type="button" class="button" data-action="close-open-project-dialog">取消</button>
           <button type="submit" class="button button-primary">打开项目</button>
