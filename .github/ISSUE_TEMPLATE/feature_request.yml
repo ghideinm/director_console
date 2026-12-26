@@ -1,17 +1,21 @@
-name: Feature Request
-description: Suggest a new feature or workflow improvement
+name: Feature Request / 功能建议
+description: Suggest a new feature or workflow improvement / 提出新功能或工作流改进建议
 title: "[Feature]: "
+type: "Feature"
 labels: ["enhancement"]
+assignees: ["ghideinm"]
 body:
   - type: textarea
     id: problem
     attributes:
-      label: Problem or Use Case
+      label: Problem or Use Case / 需求场景与痛点
+      description: What review, storyboard, or export workflow limitation does this solve? / 希望解决什么分镜、审片或导出工作流痛点？
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed Solution
+      label: Proposed Solution / 期望方案
+      description: Describe the expected UI, MCP tool, or export behavior. / 描述期望的界面交互、MCP 工具或导出行为。
     validations:
       required: true

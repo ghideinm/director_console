@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: README & Documentation / 使用说明与文档
+    url: https://github.com/ghideinm/director_console#readme
+    about: Check setup, UI usage, and MCP configuration before opening an issue. / 提交问题前可先查看安装、界面使用与 MCP 配置说明。
